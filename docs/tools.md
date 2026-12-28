@@ -36,11 +36,20 @@ For a successful single-recipient lookup by `contact`, the relay returns the sub
 
 ## Reviewing an SMS
 
-These separate tools require [SMS setup](setup.md#optional-sms-to-one-short-code) on both sides. They support one configured destination. There is no SMS inbox, contact lookup, group send or automatic switch from iMessage.
+Use these tools for an explicit SMS request after [enabling SMS](setup.md#optional-sms) on both sides. They support a single destination. Restricted installations accept only the configured five-digit code. There is no SMS inbox, group SMS or automatic switch between services.
 
-1. Call `prepare_sms` with the user’s exact `short_code` as a five-digit string and `text` as the full message. Ask for the code if missing. Never infer it from message content.
-2. Say **SMS**, read all five digits in order including leading zeros, and read the exact body verbatim. Wait for an explicit yes. Skip the review and extra yes only if the user explicitly waives review for this message.
-3. Call `send_sms` once with the returned `draft_id`, identical `short_code` and unchanged `text`. Any change requires a fresh draft and review. Never retry a send.
+Call `prepare_sms` with the full `text` and **exactly one** of the following fields.
+
+| Field | What to supply |
+| --- | --- |
+| `contact` | The user’s saved contact name. It must resolve to one phone number. Ask for the exact number if the match is ambiguous. |
+| `recipient` | The full international phone number as a string, with a leading `+` and 7–15 digits. The first digit must be nonzero. Never guess a country code. |
+| `short_code` | The exact four to six ASCII digits as a string. Preserve leading zeros and never add a country code. |
+
+For example, `{"contact":"Alex","text":"The train is late."}` prepares an unsent draft. For a successful contact lookup, the result includes `confirmation_name` for the review and `recipient` for routing.
+
+1. Say **SMS**. Use `confirmation_name` alone when present. Otherwise read the exact number or every digit of the short code. Read the full text verbatim and wait for an explicit yes. Skip both steps only when the user explicitly waives review for this particular message.
+2. Call `send_sms` once with the returned `draft_id`, unchanged `text` and exactly the returned `recipient` or `short_code`. Leave names out of the send arguments. The draft expires after three minutes. Any change requires a fresh draft and review. Never retry a send.
 
 ## Send outcomes
 

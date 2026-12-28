@@ -203,3 +203,47 @@ struct NamePage: Encodable {
         return page
     }
 }
+
+// SMS never considers email addresses. The provider stops at the second
+// matching card, enough to reject a non-unique name or shared number.
+struct SMSContact {
+    enum Search { case name(String), number(String) }
+    enum Failure: Error { case ambiguous, missing }
+
+    let identifier: String
+    let name: String
+    let numbers: [String]
+
+    private func uniqueNumber() throws -> String {
+        var resolved: String?
+        for raw in numbers {
+            guard raw.utf8.count <= 254, let value = phone(raw),
+                resolved == nil || resolved == value
+            else { throw Failure.ambiguous }
+            resolved = value
+        }
+        guard let resolved else { throw Failure.missing }
+        return resolved
+    }
+
+    static func resolve(_ input: String, lookup: (Search) throws -> [SMSContact]) throws
+        -> (card: SMSContact, number: String)
+    {
+        let cards = try lookup(.name(input))
+        guard let card = cards.first else { throw Failure.missing }
+        // A prefix search may suggest a card, but only complete name
+        // components can select one for sending. A first name is sufficient.
+        let tokens = words(input)
+        let full = words(card.name)
+        guard cards.count == 1, !card.identifier.isEmpty,
+            safe(card.name), !tokens.isEmpty, tokens.allSatisfy(full.contains)
+        else { throw Failure.ambiguous }
+        let number = try card.uniqueNumber()
+        let reverse = try lookup(.number(number))
+        guard reverse.count == 1, let check = reverse.first,
+            check.identifier == card.identifier, check.name == card.name,
+            try check.uniqueNumber() == number
+        else { throw Failure.ambiguous }
+        return (card, number)
+    }
+}

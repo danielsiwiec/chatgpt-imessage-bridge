@@ -24,10 +24,15 @@ for test in DraftTests InboxTests RelayTests; do
 done
 "$temp/DraftTests"
 "$temp/InboxTests"
-# Only this synthetic binary reads the dummy resource in its own directory.
+# Only synthetic fixtures read the SMS settings in this temporary directory.
 compile bridge/Sources/{Relay,Drafts}.swift bridge/Tests/SMSTests.swift -o "$temp/SMSTests"
 "$temp/SMSTests" disabled
 printf '05551\n' > "$temp/sms-short-code"
 "$temp/SMSTests"
+printf '1\n' > "$temp/allow-sms"
+"$temp/SMSTests" disabled
+rm "$temp/sms-short-code"
+"$temp/SMSTests" general
 node relay/test.mjs --swift "$temp/RelayTests"
+rm "$temp/allow-sms"
 scripts/bridge test-build

@@ -14,6 +14,7 @@ Sync iMessage conversations with ChatGPT on demand. Ask for your latest text, ca
 | “What’s unread?” | Incoming texts that stay unread |
 | “Find the message about the train tickets.” | Matching texts with senders and timestamps |
 | “Draft a reply to Alex saying I’ll be there at six.” | An unsent draft addressed to Alex, when sending is enabled and the name matches one person |
+| “Prepare an SMS to Alex saying the train is late. Leave it unsent.” | An SMS draft when SMS is enabled and Alex has one matching phone number |
 
 The first three requests each have a one-call path through `recent_messages`. If more than one conversation matches a name, the plugin can ask which one you mean.
 
@@ -52,12 +53,12 @@ ChatGPT is instructed to confirm every recipient and read the entire message ver
 
 Drafts expire after three minutes. A send checks the original text, recipients, account and route again and allows one attempt. A submitted result means Messages accepted the request. Delivery is unconfirmed.
 
-You can also [enable SMS to one five-digit short code](docs/setup.md#optional-sms-to-one-short-code). This requires an active paired iPhone with text message forwarding and a verified SMS account in Messages. ChatGPT must identify the message as SMS and read the full code and body before asking for approval, unless you waive review for that message.
+You can also [enable SMS](docs/setup.md#optional-sms) for saved contacts, full international phone numbers and four- to six-digit short codes. Ask for SMS explicitly. The Mac needs a verified SMS account in Messages and an active paired iPhone with text message forwarding. You can limit SMS to one five-digit code if you prefer.
 
 ## Scope
 
 - One active macOS user, one private relay and one enrolled Mac. The Mac must be awake, online and logged in.
-- Reads cover text iMessages only. SMS support is send-only and limited to the configured short code. Attachments, reactions, edits, deletions and group creation are outside this plugin.
+- Reads cover text iMessages only. SMS supports one outgoing recipient at a time. Check SMS replies in Messages. Attachments, reactions, edits, deletions and group creation are outside this plugin.
 - macOS 13 is the app’s build target. Messages uses a private database format and macOS updates can affect reading or routing.
 - The default test suite uses synthetic conversations. It builds and verifies a temporary app on macOS without launching it or touching a live inbox.
 

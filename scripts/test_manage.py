@@ -30,15 +30,23 @@ class SetupTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
                 manage.origin(bad)
 
-    def test_sms_requires_explicit_sending_and_one_code(self):
+    def test_sms_requires_explicit_sending_and_one_mode(self):
         install = ["install", self.site]
         code = ["--sms-short-code", "00000"]
-        self.assertIsNone(manage.parse_args(install).sms_short_code)
-        self.assertIsNone(manage.parse_args(install + ["--allow-send"]).sms_short_code)
+        for flags in ([], ["--allow-send"]):
+            args = manage.parse_args(install + flags)
+            self.assertFalse(args.allow_sms)
+            self.assertIsNone(args.sms_short_code)
+        args = manage.parse_args(install + ["--allow-send", "--allow-sms"])
+        self.assertTrue(args.allow_sms)
+        self.assertIsNone(args.sms_short_code)
         args = manage.parse_args(install + ["--allow-send"] + code)
         self.assertTrue(args.allow_send)
+        self.assertFalse(args.allow_sms)
         self.assertEqual(args.sms_short_code, "00000")
-        for flags in (code, ["--allow-send"] + code * 2, ["--allow"] + code):
+        for flags in (code, ["--allow-send"] + code * 2, ["--allow"] + code,
+                      ["--allow-sms"], ["--allow-send", "--allow-sms"] + code,
+                      ["--allow-send"] + code + ["--allow-sms"], ["--allow-send", "--allow-sm"]):
             with self.subTest(flags=flags), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 manage.parse_args(install + flags)
 
@@ -49,12 +57,13 @@ class SetupTests(unittest.TestCase):
                 manage.parse_sms_short_code(bad)
 
     def test_sms_setting_in_signed_resources_only_when_selected(self):
-        for flags in ([], ["--allow-send"], ["--allow-send", "--sms-short-code", "00000"]):
+        for flags in ([], ["--allow-send"], ["--allow-send", "--allow-sms"],
+                      ["--allow-send", "--sms-short-code", "00000"]):
             args = manage.parse_args(["install", self.site] + flags)
             with self.subTest(flags=flags), tempfile.TemporaryDirectory() as directory, \
                     patch.object(manage.subprocess, "run"):
                 app = manage.build(Path(directory), UUID(int=0), 0, args.origin,
-                                   args.allow_send, args.sms_short_code)
+                                   args.allow_send, args.sms_short_code, allow_sms=args.allow_sms)
                 resources = app / "Contents/Resources"
                 self.assertEqual((resources / "allow-send").read_text().strip(),
                                  "1" if args.allow_send else "0")
@@ -63,8 +72,17 @@ class SetupTests(unittest.TestCase):
                     self.assertEqual(setting.read_bytes(), b"00000\n")
                 else:
                     self.assertFalse(setting.exists())
-        with tempfile.TemporaryDirectory() as directory, self.assertRaises(SystemExit):
-            manage.build(Path(directory), UUID(int=0), 0, self.site, False, "00000")
+                general = resources / "allow-sms"
+                if "--allow-sms" in flags:
+                    self.assertEqual(general.read_bytes(), b"1\n")
+                else:
+                    self.assertFalse(general.exists())
+
+    def test_build_rejects_conflicting_sms_settings(self):
+        for sending, code, general in ((False, "00000", False), (False, None, True), (True, "00000", True)):
+            with self.subTest(sending=sending, code=code, general=general), \
+                    tempfile.TemporaryDirectory() as directory, self.assertRaises(SystemExit):
+                manage.build(Path(directory), UUID(int=0), 0, self.site, sending, code, allow_sms=general)
 
     def test_device_record(self):
         first, second = manage.make_device(), manage.make_device()

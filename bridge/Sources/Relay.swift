@@ -139,12 +139,20 @@ struct Enrollment {
 
     static func validInbox(_ op: String, _ args: Object) -> Bool {
         if op == "sms_draft" || op == "submit_sms" {
-            guard let code = args["short_code"] as? String, DraftBook.allowedSMS(code),
-                let text = args["text"] as? String, DraftBook.validText(text)
-            else { return false }
-            if op == "sms_draft" { return args.count == 2 }
-            guard args.count == 3, let id = args["draft_id"] as? String else { return false }
-            return UUID(uuidString: id)?.uuidString.lowercased() == id
+            guard let text = args["text"] as? String, DraftBook.validText(text) else { return false }
+            if op == "sms_draft" {
+                guard args.count == 2 else { return false }
+                if let name = args["contact"] { return DraftBook.smsPolicy == .general && contactName(name) }
+            } else {
+                guard args.count == 3, let id = args["draft_id"] as? String,
+                    UUID(uuidString: id)?.uuidString.lowercased() == id
+                else { return false }
+            }
+            if let code = args["short_code"] as? String {
+                return !code.hasPrefix("+") && DraftBook.allowedSMS(code)
+            }
+            guard let phone = args["recipient"] as? String else { return false }
+            return phone.hasPrefix("+") && DraftBook.allowedSMS(phone)
         }
         if op == "draft" || op == "submit_draft" {
             guard let text = args["text"] as? String, DraftBook.validText(text) else { return false }

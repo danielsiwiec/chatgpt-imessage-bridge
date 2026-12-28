@@ -12,7 +12,7 @@ Run `./scripts/test.sh` from the repository root. On macOS this includes Swift i
 
 ## 2. Create the private Site
 
-Use the Sites publishing workflow with a new **owner-only** project. Choose **iMessage** as the plugin name. A suggested description is “Sync iMessage conversations with ChatGPT on demand. Check recent messages, search threads and optionally review replies.”
+Use the Sites publishing workflow with a new **owner-only** project. Choose **iMessage** as the plugin name. A suggested description is “Sync iMessage conversations with ChatGPT on demand. Check recent messages, search threads and review outgoing iMessages or SMS when enabled.”
 
 1. Use the contents of [relay/](../relay) as the Site source root. Copy the hidden `.openai` directory too. Preserve the project ID assigned by Sites.
 2. In the private project, use `.openai/hosting.example.json` as a guide for `.openai/hosting.json`. Set `project_id` to the assigned value, `capabilities` to `["mcp"]`, `d1` to `"DB"` and `r2` to `null`. Omit `static`. Keep the actual manifest in the private Site source only. If copying ignore rules, check that Sites can track this manifest.
@@ -36,6 +36,7 @@ Give every installation a new key. Keep the following values in a trusted passwo
 | `BRIDGE_DEVICE` | Fresh JSON object with a lowercase UUID in `device` and 32 random bytes encoded as standard padded Base64 in `key` | Site runtime secret as a single JSON string, and the same two fields on the Mac |
 | Site service token | Private Site management result `get_site` → `siwc_bypass_bearer_token` for this exact Site | Mac Keychain only |
 | `BRIDGE_ALLOW_SEND` | Leave unset initially | Optional Site runtime setting |
+| `BRIDGE_ALLOW_SMS` or `BRIDGE_SMS_SHORT_CODE` | Leave both unset initially | Optional Site runtime settings for [SMS](#optional-sms) |
 
 `./scripts/bridge generate-device` writes a fresh device record only to a pipe. A trusted provisioning process can capture it in memory with the following Python code, store the record in a secret manager and use it for both steps. Avoid printing the returned object.
 
@@ -91,15 +92,21 @@ Read [the review rules](tools.md#reviewing-a-reply) first. Open Messages and use
 
 For a safe check, ask ChatGPT to prepare a draft for a known contact and **leave it unsent**. For a unique match, expect the name you gave and the complete message in the confirmation. The tool result still contains the exact address. The draft expires automatically after three minutes. To turn sending off, remove the relay setting, republish, and reinstall locally without `--allow-send`.
 
-## Optional SMS to one short code
+## Optional SMS
 
-SMS stays off when you enable iMessage replies. To add one SMS destination, use an active paired iPhone with Text Message Forwarding enabled for this Mac. Messages must have a verifiable SMS account.
+SMS stays off when you enable iMessage replies. To add it, use an active paired iPhone with Text Message Forwarding enabled for this Mac. Messages must have one connected SMS account that the bridge can verify.
 
-1. Follow the reply installation steps above. Add `--sms-short-code CODE` alongside `--allow-send` on the install command. Replace `CODE` with exactly five ASCII digits, including any leading zeros. The installer signs that destination into the app.
-2. Keep `BRIDGE_ALLOW_SEND` set to `1`. Set the private Site’s `BRIDGE_SMS_SHORT_CODE` to the **same five digits as a string** and republish. Each side checks the destination independently.
-3. Ask ChatGPT to [prepare an SMS](tools.md#reviewing-an-sms) to the configured code and leave it unsent. Verify the message type, every digit and the complete text. A draft cannot verify carrier delivery.
+Choose one mode. Follow the reply installation steps above, using the flags below. Keep `BRIDGE_ALLOW_SEND` set to the string `1` and set only the corresponding SMS setting on the private Site. Republish after making changes.
 
-To disable SMS while keeping iMessage replies, remove `BRIDGE_SMS_SHORT_CODE`, republish and reinstall with only `--allow-send`. Changing the code requires updating both sides. Never edit the signed bundle in place.
+| Destinations | Mac install flags | Additional Site setting |
+| --- | --- | --- |
+| Saved contact, full international number or four- to six-digit short code | `--allow-send --allow-sms` | `BRIDGE_ALLOW_SMS` set to `1` |
+| One five-digit short code only | `--allow-send --sms-short-code CODE` | `BRIDGE_SMS_SHORT_CODE` set to the same five ASCII digits as a string, including any leading zeros |
+| iMessage only | `--allow-send` | Both SMS settings unset |
+
+To upgrade from one code to general SMS, update both the app and relay source, reinstall with `--allow-send --allow-sms` and replace `BRIDGE_SMS_SHORT_CODE` with `BRIDGE_ALLOW_SMS=1`. Combining modes disables SMS. Each side checks the destination independently. Never edit the signed bundle in place.
+
+In a fresh chat, ask ChatGPT to [prepare an SMS](tools.md#reviewing-an-sms) and leave it unsent. For example, “Draft an SMS to Alex saying I’ll be there at six. Leave it unsent.” For a restricted installation, supply the configured code instead. Verify the message type, destination and complete text. A draft cannot verify carrier delivery.
 
 ## Upgrade, revoke or remove
 

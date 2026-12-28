@@ -139,11 +139,6 @@ private func lookupRoute(_ selector: Object) throws -> DraftBook.Route {
     guard sendingEnabled, ownerActive(), MessagesAdapter.readyForDraft() else {
         throw DraftBook.Failure.unavailable
     }
-    if let code = selector["short_code"] as? String {
-        guard selector.count == 1, DraftBook.allowedSMS(code) else { throw DraftBook.Failure.invalid }
-        let account = try DispatchQueue.main.sync { try MessagesAdapter.smsAccount(code: code) }
-        return DraftBook.Route(participants: [code], guid: "", account: account, smsCode: code)
-    }
     let value = try readLocal("send_route", selector)
     switch value["error"] as? String {
     case "ambiguous_recipient": throw DraftBook.Failure.ambiguous
@@ -157,14 +152,63 @@ private func lookupRoute(_ selector: Object) throws -> DraftBook.Route {
     }
 }
 
+// Resolve locally and fetch only a card's name and phones. Never open a
+// conversation or prompt for missing permissions while routing an SMS.
+private func smsCards(_ search: SMSContact.Search) throws -> [SMSContact] {
+    guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else {
+        throw DraftBook.Failure.invalid
+    }
+    let request = CNContactFetchRequest(keysToFetch: [
+        CNContactFormatter.descriptorForRequiredKeys(for: .fullName),
+        CNContactPhoneNumbersKey as CNKeyDescriptor,
+    ])
+    switch search {
+    case .name(let name): request.predicate = CNContact.predicateForContacts(matchingName: name)
+    case .number(let number):
+        request.predicate = CNContact.predicateForContacts(matching: CNPhoneNumber(stringValue: number))
+    }
+    var matches: [SMSContact] = []
+    try CNContactStore().enumerateContacts(with: request) { card, stop in
+        matches.append(SMSContact(
+            identifier: card.identifier,
+            name: CNContactFormatter.string(from: card, style: .fullName) ?? "",
+            numbers: card.phoneNumbers.map { $0.value.stringValue }))
+        if matches.count > 1 { stop.pointee = true }
+    }
+    return matches
+}
+
+private func lookupSMSRoute(_ selector: Object) throws -> DraftBook.Route {
+    guard sendingEnabled, ownerActive(), MessagesAdapter.readyForDraft() else {
+        throw DraftBook.Failure.unavailable
+    }
+    let sms: DraftBook.Route.SMS
+    if let name = selector["contact"] as? String {
+        guard DraftBook.smsPolicy == .general else { throw DraftBook.Failure.invalid }
+        do {
+            let (card, number) = try SMSContact.resolve(name, lookup: smsCards)
+            sms = .init(address: number, contact: .init(identifier: card.identifier, name: card.name))
+        } catch SMSContact.Failure.ambiguous { throw DraftBook.Failure.ambiguous }
+        catch SMSContact.Failure.missing { throw DraftBook.Failure.missing }
+    } else {
+        guard let address = (selector["short_code"] ?? selector["recipient"]) as? String else {
+            throw DraftBook.Failure.invalid
+        }
+        sms = .init(address: address)
+    }
+    let account = try DispatchQueue.main.sync { try MessagesAdapter.smsAccount(address: sms.address) }
+    return DraftBook.Route(participants: [sms.address], guid: "", account: account, sms: sms)
+}
+
 private func attemptMessage(_ route: DraftBook.Route, _ text: String, _ deadline: Int64) throws -> Bool {
     guard sendingEnabled, ownerActive(), MessagesAdapter.permissionGranted(), nowMillis() < deadline else {
         return false
     }
     return try DispatchQueue.main.sync {
         guard ownerActive() else { return false }
-        if let code = route.smsCode {
-            return try MessagesAdapter.submitSMS(code: code, account: route.account, text: text, deadline: deadline)
+        if let sms = route.sms {
+            return try MessagesAdapter.submitSMS(
+                address: sms.address, account: route.account, text: text, deadline: deadline)
         }
         return try MessagesAdapter.submit(
             participants: route.participants, guid: route.guid,
@@ -188,7 +232,9 @@ private func runLoopAgent(_ origin: URL, _ endpoint: Enrollment) async {
     defer { ProcessInfo.processInfo.endActivity(activity) }
     var delay: UInt64 = 1
     var failures = 0
-    let drafts = sendingEnabled ? DraftBook(clock: nowMillis, lookup: lookupRoute, attempt: attemptMessage) : nil
+    let drafts = sendingEnabled
+        ? DraftBook(clock: nowMillis, lookup: lookupRoute, lookupSMS: lookupSMSRoute, attempt: attemptMessage)
+        : nil
     while !Task.isCancelled {
         drafts?.prune()
         do {

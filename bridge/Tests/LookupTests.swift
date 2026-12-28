@@ -29,6 +29,7 @@ private func search(_ text: String, limit: Int = 10) throws -> Results {
 
 @main private struct Tests {
     static func main() throws {
+        try smsContacts()
         let names = try search("Jo Di")
         let label = String(repeating: "a", count: 60)
         let longEmail = try Query("user@\(label).\(label).example.test")
@@ -156,5 +157,38 @@ private func search(_ text: String, limit: Int = 10) throws -> Results {
         assert(!matchesUser(effectiveUID: 501, enrolled: "-1"))
         assert(!matchesUser(effectiveUID: 501, enrolled: ""))
         print("Synthetic contact filters and host identity tests passed")
+    }
+
+    private static func smsContacts() throws {
+        let phone = "+12025550100"
+        let card = SMSContact(identifier: "card", name: "Zoë Lee", numbers: ["+1 (202) 555-0100", phone])
+        let other = SMSContact(identifier: "other", name: card.name, numbers: [phone])
+        func resolve(_ cards: [SMSContact], _ reverse: [SMSContact], query: String = "Zoe") throws -> String {
+            try SMSContact.resolve(query) { search in
+                switch search {
+                case .name(let name):
+                    precondition(name == query)
+                    return cards
+                case .number(let exact):
+                    precondition(exact == phone)
+                    return reverse
+                }
+            }.number
+        }
+        let single = try resolve([card], [card])
+        precondition(single == phone)
+        precondition((try? resolve([card], [card], query: "Zo")) == nil)
+        precondition((try? resolve([], [card])) == nil)
+        precondition((try? resolve([card, other], [card])) == nil)
+        precondition((try? resolve([card], [card, other])) == nil)
+        precondition((try? resolve([card], [other])) == nil)
+        precondition((try? resolve([card], [])) == nil)
+        // A local-format number or extension cannot disappear and silently
+        // make an incomplete card look like a single safe destination.
+        for numbers in [[], [phone, "202-555-0101"], [phone, "+12025550101"], [phone, phone + " x4"]] {
+            let changed = SMSContact(identifier: card.identifier, name: card.name, numbers: numbers)
+            precondition((try? resolve([changed], [card])) == nil)
+            precondition((try? resolve([card], [changed])) == nil)
+        }
     }
 }

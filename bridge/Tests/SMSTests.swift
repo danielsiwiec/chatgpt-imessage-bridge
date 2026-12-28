@@ -6,7 +6,14 @@ import Foundation
         let code = "05551"
         let body = "Café 🌲\nFixture"
         let args: Object = ["short_code": code, "text": body]
-        if CommandLine.arguments.dropFirst().first == "disabled" {
+        let mode = CommandLine.arguments.dropFirst().first
+        if mode == "general" {
+            general()
+            return
+        }
+        precondition(!Enrollment.validInbox("sms_draft", ["recipient": "+12025550123", "text": body]))
+        precondition(!Enrollment.validInbox("sms_draft", ["contact": "Alex", "text": body]))
+        if mode == "disabled" {
             precondition(!DraftBook.allowedSMS(code))
             precondition(!Enrollment.validInbox("sms_draft", args))
             return
@@ -23,7 +30,7 @@ import Foundation
             precondition(!Enrollment.validInbox("sms_draft", args.merging([extra: "X"]) { a, _ in a }))
         }
         typealias Route = DraftBook.Route
-        let sms = Route(participants: [code], guid: "", account: "SMS:fixture", smsCode: code)
+        let sms = Route(participants: [code], guid: "", account: "SMS:fixture", sms: .init(address: code))
         let peer = "recipient@example.invalid"
         let direct = Route(participants: [peer], guid: "", account: "fixture")
         var now: Int64 = 1_800_000_000_000
@@ -33,7 +40,10 @@ import Foundation
         let drafts = DraftBook(
             clock: { now },
             lookup: { target in
-                if target["recipient"] as? String == peer { return direct }
+                precondition(target["recipient"] as? String == peer)
+                return direct
+            },
+            lookupSMS: { target in
                 guard target["short_code"] as? String == code, let route = candidate else {
                     throw DraftBook.Failure.invalid
                 }
@@ -55,9 +65,9 @@ import Foundation
             return ["draft_id": result["draft_id"] as! String, "short_code": code, "text": body]
         }
         for invalid in [
-            nil, direct, Route(participants: ["05552"], guid: "", account: sms.account, smsCode: code),
+            nil, direct, Route(participants: ["05552"], guid: "", account: sms.account, sms: .init(address: code)),
             Route(participants: [code], guid: "", account: sms.account),
-            Route(participants: [code], guid: "iMessage;-;05551", account: sms.account, smsCode: code),
+            Route(participants: [code], guid: "iMessage;-;05551", account: sms.account, sms: .init(address: code)),
         ] {
             candidate = invalid
             precondition(call("sms_draft", args)["error"] as? String == "sms_route_unavailable")
@@ -71,7 +81,7 @@ import Foundation
         precondition(call("submit_sms", changed)["status"] as? String == "blocked")
         precondition(call("submit_sms", current)["error"] as? String == "draft_unavailable")
         let switched = prepare()
-        candidate = Route(participants: [code], guid: "", account: "different", smsCode: code)
+        candidate = Route(participants: [code], guid: "", account: "different", sms: .init(address: code))
         precondition(call("submit_sms", switched)["status"] as? String == "blocked")
         candidate = sms
         let cross = prepare()
@@ -123,5 +133,110 @@ import Foundation
         precondition(repeated["error"] as? String == "draft_unavailable" && attempts == 3)
         print(
             "PASS exact SMS route, one-use drafts, transport separation, account changes and no retry")
+    }
+
+    private static func general() {
+        let body = "Exact text 🌳"
+        let phone = "+12025550123"
+        let name = "Alex"
+        let person: Object = ["contact": name, "text": body]
+        let number: Object = ["recipient": phone, "text": body]
+        let code: Object = ["short_code": "004321", "text": body]
+        let id = UUID().uuidString.lowercased()
+        for destination in [code, number, person] {
+            precondition(Enrollment.validInbox("sms_draft", destination))
+            var submit = destination
+            submit["draft_id"] = id
+            precondition(Enrollment.validInbox("submit_sms", submit) == (destination["contact"] == nil))
+            for key in ["recipient", "short_code", "contact", "chat_id", "skip_review"] where destination[key] == nil {
+                var extra = destination
+                extra[key] = phone
+                precondition(!Enrollment.validInbox("sms_draft", extra))
+            }
+        }
+        for valid in ["0000", "00001", "456789"] {
+            precondition(Enrollment.validInbox("sms_draft", ["short_code": valid, "text": body]))
+        }
+        for valid in ["+1234567", "+123456789012345"] {
+            precondition(Enrollment.validInbox("sms_draft", ["recipient": valid, "text": body]))
+        }
+        for bad in ["123", "1234567", " 05551", "+05551", "０５５５１", "05551\n", phone] {
+            precondition(!Enrollment.validInbox("sms_draft", ["short_code": bad, "text": body]))
+        }
+        for bad in ["00001", "2025550123", "+01234567", "+12025550;12", "+12025550123\n", "+123456",
+                    "+1234567890123456", "+1234567@invalid.test", "a@invalid.test", "+１２３４５６７"] {
+            precondition(!Enrollment.validInbox("sms_draft", ["recipient": bad, "text": body]))
+        }
+        precondition(!Enrollment.validInbox("sms_draft", ["contact": phone, "text": body]))
+
+        typealias Route = DraftBook.Route
+        let direct = Route(participants: [phone], guid: "", account: "fixture")
+        func route(_ address: String, _ card: Route.SMS.Identity? = nil) -> Route {
+            Route(participants: [address], guid: "", account: "SMS:fixture", sms: .init(address: address, contact: card))
+        }
+        var contact = Route.SMS.Identity(identifier: "fixture", name: "Alex Lee")
+        var resolved = phone
+        var attempts = 0
+        var invalid = false
+        let book = DraftBook(
+            clock: { 100 },
+            lookup: { _ in direct },
+            lookupSMS: { target in
+                if invalid { return direct }
+                if target["contact"] as? String == name { return route(resolved, contact) }
+                if let short = target["short_code"] as? String { return route(short) }
+                return route(resolved)
+            },
+            attempt: { target, text, _ in
+                precondition(target.sms != nil && text == body)
+                attempts += 1
+                return true
+            })
+        func call(_ op: String, _ data: Object) -> Object { book.execute(op, data, deadline: 9000) }
+        func draft(_ data: Object) -> Object {
+            var reply = call("sms_draft", data)
+            let field = data["short_code"] == nil ? "recipient" : "short_code"
+            precondition(Set(reply.keys) == [field, "text", "draft_id", "expires_at"])
+            precondition(reply[field] as? String == (data["short_code"] as? String ?? phone))
+            precondition(reply["text"] as? String == body)
+            reply.removeValue(forKey: "expires_at")
+            return reply
+        }
+        invalid = true
+        precondition(call("sms_draft", number)["error"] as? String == "sms_route_unavailable")
+        invalid = false
+        var pending = draft(person)
+        resolved = "+12025550124"
+        precondition(call("submit_sms", pending)["status"] as? String == "blocked")
+        precondition(call("sms_draft", number)["error"] as? String == "sms_route_unavailable")
+        resolved = phone
+        pending = draft(person)
+        contact = .init(identifier: "different", name: "Alex Lee")
+        precondition(call("submit_sms", pending)["status"] as? String == "blocked")
+        pending = draft(person)
+        contact = .init(identifier: "different", name: "Alex Kim")
+        precondition(call("submit_sms", pending)["status"] as? String == "blocked")
+        pending = draft(number)
+        pending["recipient"] = "+12025550124"
+        precondition(call("submit_sms", pending)["status"] as? String == "blocked")
+        pending = draft(code)
+        pending["short_code"] = "004322"
+        precondition(call("submit_sms", pending)["status"] as? String == "blocked")
+        // Both services can accept the same number. The operation is pinned too.
+        let sms = draft(number)
+        let changed: Object = ["draft_id": sms["draft_id"]!, "text": body, "recipients": [phone]]
+        precondition(call("submit_draft", changed)["status"] as? String == "blocked")
+        let imessage = call("draft", number)
+        pending = number
+        pending["draft_id"] = imessage["draft_id"]
+        precondition(call("submit_sms", pending)["status"] as? String == "blocked")
+        precondition(attempts == 0)
+        for data in [person, number, code] {
+            pending = draft(data)
+            precondition(call("submit_sms", pending)["status"] as? String == "submitted")
+            precondition(call("submit_sms", pending)["error"] as? String == "draft_unavailable")
+        }
+        precondition(attempts == 3)
+        print("PASS SMS numbers, saved contacts, short codes, exact routes and transport separation")
     }
 }

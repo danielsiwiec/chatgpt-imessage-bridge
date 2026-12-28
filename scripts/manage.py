@@ -58,12 +58,16 @@ def verify(app):
           "The installed app does not match this project.")
 
 
-def build(folder, host, uid, site, sending, sms_short_code=None):
+def build(folder, host, uid, site, sending, sms_short_code=None, *, allow_sms=False):
     settings = {
         "host-uuid": str(host), "host-uid": str(uid), "relay-origin": site,
         "python-path": sys.executable, "allow-send": "1" if sending else "0",
     }
-    if sms_short_code is not None:
+    if allow_sms:
+        check(sending, "--allow-sms requires --allow-send.")
+        check(sms_short_code is None, "Choose either --allow-sms or --sms-short-code.")
+        settings["allow-sms"] = "1"
+    elif sms_short_code is not None:
         check(sending, "--sms-short-code requires --allow-send.")
         settings["sms-short-code"] = parse_sms_short_code(sms_short_code)
     app = folder / BUNDLE
@@ -87,14 +91,14 @@ def build(folder, host, uid, site, sending, sms_short_code=None):
     return app
 
 
-def install(site, sending, sms_short_code=None):
+def install(site, sending, sms_short_code=None, *, allow_sms=False):
     check(not os.path.lexists(APP), "An app already exists here. See the upgrade steps before replacing it.")
     check(not os.path.lexists(AGENT) and not loaded(), "Stop the existing login job first.")
     data = subprocess.check_output(["/usr/sbin/system_profiler", "SPHardwareDataType", "-xml"], timeout=15)
     host = uuid.UUID(plistlib.loads(data)[0]["_items"][0]["platform_UUID"])
     APP.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=APP.parent) as folder:
-        app = build(Path(folder), host, os.getuid(), site, sending, sms_short_code)
+        app = build(Path(folder), host, os.getuid(), site, sending, sms_short_code, allow_sms=allow_sms)
         app.rename(APP)
     print("Installed in ~/Applications. Enable Full Disk Access for the app, then run scripts/bridge permissions.")
 
@@ -106,7 +110,8 @@ def test_build():
         resources = app / "Contents/Resources"
         check((resources / "reader.py").is_file() and (resources / "allow-send").read_text().strip() == "0",
               "Missing reader or unexpected send setting.")
-        check(not (resources / "sms-short-code").exists(), "Unexpected SMS setting.")
+        check(not any((resources / name).exists() for name in ("allow-sms", "sms-short-code")),
+              "Unexpected SMS setting.")
     print("Disposable signed app verified.")
 
 
@@ -185,8 +190,11 @@ def parse_args(argv=None):
     setup = subs.add_parser("install", allow_abbrev=False, help="build for the current Mac and account")
     setup.add_argument("origin", type=origin)
     setup.add_argument("--allow-send", action="store_true", help="enable optional Messages automation")
-    setup.add_argument("--sms-short-code", action="append", type=parse_sms_short_code, metavar="CODE",
-                       help="allow SMS to one five-digit short code only (requires --allow-send)")
+    sms = setup.add_mutually_exclusive_group()
+    sms.add_argument("--allow-sms", action="store_true",
+                     help="allow SMS to contacts, international numbers and short codes (requires --allow-send)")
+    sms.add_argument("--sms-short-code", action="append", type=parse_sms_short_code, metavar="CODE",
+                     help="allow SMS to one five-digit short code only (requires --allow-send)")
     subs.add_parser("enroll", help="provision Keychain").add_argument("--stdin", action="store_true")
     for name, help_text in [
         ("generate-device", "write a fresh BRIDGE_DEVICE record to a private pipe"),
@@ -197,6 +205,8 @@ def parse_args(argv=None):
     ]:
         subs.add_parser(name, help=help_text)
     args = parser.parse_args(argv)
+    if args.action == "install" and args.allow_sms and not args.allow_send:
+        setup.error("--allow-sms requires --allow-send")
     if args.action == "install" and args.sms_short_code is not None:
         if not args.allow_send:
             setup.error("--sms-short-code requires --allow-send")
@@ -222,7 +232,7 @@ def main():
     check(os.getuid() == os.geteuid() == os.stat("/dev/console").st_uid and os.getuid() != 0,
           "Use the active desktop account without sudo.")
     if args.action == "install":
-        install(args.origin, args.allow_send, args.sms_short_code)
+        install(args.origin, args.allow_send, args.sms_short_code, allow_sms=args.allow_sms)
         return
     if args.action == "stop":
         stop()

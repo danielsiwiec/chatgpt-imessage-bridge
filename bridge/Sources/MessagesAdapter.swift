@@ -88,14 +88,14 @@ enum MessagesAdapter {
         }
     }
 
-    /// Resolve only the allowlisted code on a live SMS account. Keep its ID
+    /// Resolve the exact address on a live SMS account. Keep its ID
     /// on the device so submission can verify the exact same route.
-    static func smsAccount(code: String) throws -> String {
-        guard DraftBook.allowedSMS(code) else { throw Failure.unavailable }
+    static func smsAccount(address: String) throws -> String {
+        guard DraftBook.allowedSMS(address) else { throw Failure.unavailable }
         let reply = try invoke(
             "bridgesms",
             [
-                Descriptor(string: code), Descriptor(string: ""), Descriptor(string: ""),
+                Descriptor(string: address), Descriptor(string: ""), Descriptor(string: ""),
                 Descriptor(boolean: false), Descriptor(date: Date()),
             ], from: smsSource)
         guard reply.descriptorType == typeAEList, reply.numberOfItems == 2,
@@ -105,15 +105,15 @@ enum MessagesAdapter {
         return account
     }
 
-    static func submitSMS(code: String, account: String, text: String, deadline: Int64) throws -> Bool {
-        guard DraftBook.allowedSMS(code), validAccount(account), DraftBook.validText(text),
+    static func submitSMS(address: String, account: String, text: String, deadline: Int64) throws -> Bool {
+        guard DraftBook.allowedSMS(address), validAccount(account), DraftBook.validText(text),
             deadline > Int64(Date().timeIntervalSince1970 * 1000)
         else { return false }
         let cutoff = Date(timeIntervalSince1970: TimeInterval(deadline / 1000))
         let reply = try invoke(
             "bridgesms",
             [
-                Descriptor(string: code), Descriptor(string: account), Descriptor(string: text),
+                Descriptor(string: address), Descriptor(string: account), Descriptor(string: text),
                 Descriptor(boolean: true), Descriptor(date: cutoff),
             ], from: smsSource)
         switch reply.stringValue {
@@ -174,7 +174,7 @@ enum MessagesAdapter {
             return (id of aValue) is (id of bValue)
         end samevalue
 
-        on bridgesms(targetCode, pinnedID, outgoingText, submitNow, expiresOn)
+        on bridgesms(targetAddress, pinnedID, outgoingText, submitNow, expiresOn)
             try
                 with timeout of 3 seconds
                     tell application id "com.apple.MobileSMS"
@@ -191,7 +191,7 @@ enum MessagesAdapter {
                         if submitNow then
                             if not my samevalue(activeID, pinnedID) then return "blocked"
                         end if
-                        set exactTarget to participant targetCode of chosenAccount
+                        set exactTarget to participant targetAddress of chosenAccount
                         set routeAccount to get account of exactTarget
                         if (service type of routeAccount) is not SMS then return "blocked"
                         if (enabled of routeAccount) is not true then return "blocked"
@@ -199,7 +199,7 @@ enum MessagesAdapter {
                         set routeID to get id of routeAccount
                         if not my samevalue(routeID, activeID) then return "blocked"
                         set observedHandle to get handle of exactTarget
-                        if not my samevalue(observedHandle, targetCode) then return "blocked"
+                        if not my samevalue(observedHandle, targetAddress) then return "blocked"
                     end tell
                     if not submitNow then return {"ready", activeID}
                     if (current date) is greater than or equal to expiresOn then return "blocked"

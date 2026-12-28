@@ -126,6 +126,8 @@ function assertPrivate() {
     registration.key,
     'Fixture text',
     '"short_code"',
+    '"recipient"',
+    '"contact"',
     'Fixture query',
     'Fixture person',
     'fixture@example.invalid',
@@ -912,6 +914,151 @@ console.log(
   'PASS opt-in SMS, one exact short code, separate routes, exact readback instructions and no retries',
 )
 
+// General SMS remains opt-in on upgrades. Its selectors are mutually exclusive,
+// and a contact becomes one exact phone number before the reviewed submission.
+const generalSMS = { ...sending, BRIDGE_ALLOW_SMS: '1' }
+const phoneProposal = { recipient: exampleRecipient, text: exampleText }
+const phoneSubmission = { ...phoneProposal, draft_id: randomUUID() }
+const phonePrepared = { ...phoneSubmission, expires_at: time + 180000 }
+const phoneOperations = [
+  ['sms_draft', phoneProposal],
+  ['sms_draft', proposal],
+  ['submit_sms', phoneSubmission],
+]
+const generalCatalog = await rpc('tools/list', {}, '', generalSMS, installed)
+assert.deepEqual(generalCatalog.tools.slice(0, 8), catalog.tools)
+assert.deepEqual(generalCatalog.tools.slice(8).map((t) => t.name), Object.values(smsNames))
+for (const t of generalCatalog.tools.slice(8)) {
+  const submits = t.name === 'send_sms'
+  const { properties, required, additionalProperties } = t.inputSchema
+  assert.equal(additionalProperties, false)
+  assert.deepEqual(Object.keys(properties).sort(), [
+    submits ? 'draft_id' : 'contact',
+    'recipient',
+    'short_code',
+    'text',
+  ])
+  assert.deepEqual(required, submits ? ['draft_id', 'text'] : ['text'])
+  assert.equal(properties.short_code.pattern, '^[0-9]{4,6}$')
+  assert.equal(properties.recipient.pattern, '^\\+[1-9][0-9]{6,14}$')
+  assert.deepEqual(t.annotations, smsCatalog.tools.find((s) => t.name === s.name).annotations)
+  for (const phrase of [
+    'exactly one of',
+    'say SMS',
+    'confirmation_name alone',
+    'all digits of the short code',
+    'entire exact text verbatim',
+    'explicit yes',
+    'THIS SMS without review',
+    'Never retry a send or switch to iMessage',
+  ])
+    assert.ok(t.description.includes(phrase))
+}
+const beforeGeneral = jobCount()
+for (const config of [
+  ...[1, true, null, 'true', ' 1', '0', ''].map((BRIDGE_ALLOW_SMS) => ({ ...sending, BRIDGE_ALLOW_SMS })),
+  ...[code, '', null, false].map((BRIDGE_SMS_SHORT_CODE) => ({ ...generalSMS, BRIDGE_SMS_SHORT_CODE })),
+  { ...smsSettings, BRIDGE_ALLOW_SMS: '0' },
+]) {
+  assert.deepEqual(await rpc('tools/list', {}, '', config), catalog)
+  for (const [op, args] of [...smsOperations, ...phoneOperations])
+    error(await callInbox(op, args, owner, config), 'invalid_or_disabled_operation')
+}
+for (const [op, args] of phoneOperations) {
+  for (const config of [smsSettings, sending, { BRIDGE_ALLOW_SMS: '1' }])
+    error(await callInbox(op, args, owner, config), 'invalid_or_disabled_operation')
+  for (const viewer of ['', 'another-viewer'])
+    error(await callInbox(op, args, viewer, generalSMS), 'owner_required')
+}
+const invalidNumbers = [
+  exampleRecipient.slice(1),
+  exampleRecipient + '\n',
+  '+' + code,
+  '+01234567',
+  '+123456',
+  '+1234567890123456',
+  '+1 202 555 0123',
+  '+１２０２５５５０１２３',
+  '…0123',
+  email,
+  [exampleRecipient],
+  12345678,
+  null,
+]
+for (const [op, fields] of [
+  ['sms_draft', { text: exampleText }],
+  ['submit_sms', { draft_id: phoneSubmission.draft_id, text: exampleText }],
+]) {
+  for (const target of [
+    {},
+    { recipient: exampleRecipient, short_code: code },
+    { contact: proposal.contact, short_code: code },
+    { recipient: exampleRecipient, contact: proposal.contact },
+    { recipients: [exampleRecipient] },
+    { chat_id: 7 },
+    { recipient: exampleRecipient, approved: true },
+    { recipient: exampleRecipient, confirmation_name: proposal.contact },
+    ...invalidNumbers.map((recipient) => ({ recipient })),
+    ...['123', '1234567', '+1234', '123４', 12345, '1234\n', ' 1234'].map((short_code) => ({ short_code })),
+    ...['A', 'A B', 'Fixture\u202ePerson', exampleRecipient, email, code].map((contact) => ({ contact })),
+  ])
+    error(await callInbox(op, { ...fields, ...target }, owner, generalSMS), 'invalid_or_disabled_operation')
+}
+error(
+  await callInbox('submit_sms', { ...proposal, draft_id: phoneSubmission.draft_id }, owner, generalSMS),
+  'invalid_or_disabled_operation',
+)
+assert.equal(jobCount(), beforeGeneral)
+
+const generalDraft = (args, data) => inboxResponse('sms_draft', args, { data }, generalSMS)
+for (const destination of [
+  { short_code: '0123' },
+  { short_code: '01234' },
+  { short_code: '012345' },
+  { recipient: '+1234567' },
+  { recipient: '+123456789012345' },
+  { recipient: exampleRecipient },
+]) {
+  const args = { ...destination, text: exampleText }
+  const sendArgs = { ...args, draft_id: randomUUID() }
+  const data = { ...sendArgs, expires_at: time + 180000 }
+  assert.deepEqual(success(await generalDraft(args, data)), { source: 'SMS', data })
+  assert.deepEqual(
+    success(await inboxResponse('submit_sms', sendArgs, { data: { status: 'submitted' } }, generalSMS)),
+    { source: 'SMS', data: { status: 'submitted' } },
+  )
+}
+for (const contact of ['  Zoë ', '李明', 'Jo-Anne D’Angelo']) {
+  const result = await generalDraft({ contact, text: exampleText }, phonePrepared)
+  assert.deepEqual(success(result), {
+    source: 'SMS',
+    data: { ...phonePrepared, confirmation_name: contact.trim() },
+  })
+}
+for (const reason of ['ambiguous_recipient', 'recipient_not_found', 'sms_route_unavailable'])
+  error(await inboxResponse('sms_draft', proposal, { error: reason }, generalSMS), reason)
+for (const args of [phoneProposal, proposal]) {
+  for (const data of [
+    prepared,
+    smsPrepared,
+    { ...phonePrepared, text: 'different' },
+    { ...phonePrepared, confirmation_name: 'Another name' },
+    { ...phonePrepared, short_code: code },
+    ...invalidNumbers.map((recipient) => ({ ...phonePrepared, recipient })),
+  ])
+    error(await generalDraft(args, data), 'messages_unavailable')
+}
+error(await generalDraft(phoneProposal, { ...phonePrepared, recipient: '+12025550124' }), 'messages_unavailable')
+error(await generalDraft(smsProposal, phonePrepared), 'messages_unavailable')
+error(await generalDraft(smsProposal, { ...smsPrepared, short_code: '55502' }), 'messages_unavailable')
+error(await inboxResponse('draft', proposal, { data: phonePrepared }, generalSMS), 'messages_unavailable')
+error(await inboxResponse('submit_sms', phoneSubmission, { data: { status: 'delivered' } }, generalSMS), uncertain)
+const beforePhoneTimeout = jobCount()
+error(await callInbox('submit_sms', phoneSubmission, owner, generalSMS), uncertain)
+assert.equal(jobCount(), beforePhoneTimeout + 1)
+assert.equal(mailbox(), undefined)
+console.log('PASS SMS by name, exact number or short code, exclusive configuration and validated replies')
+
 for (const [op, args, data] of [
   ...inboxCases,
   ['recent', undefined, { messages: [{ ...incomingRow, unread: false }], truncated: false }],
@@ -1239,8 +1386,18 @@ for (const [op, args] of [['draft', proposal], ['submit_draft', submission], ...
   clearQueue()
 }
 // Revalidate the code at claim time, including rotation and queued invalid jobs.
+for (const [op, args] of phoneOperations) {
+  for (const config of [sending, smsSettings, { ...generalSMS, BRIDGE_SMS_SHORT_CODE: code }]) {
+    time++
+    queueInbox(op, args)
+    await check(poll(inboxPollPacket(), undefined, config), 403)
+    assert.equal(mailbox().state, 'queued')
+    clearQueue()
+  }
+}
 for (const [op, args] of smsOperations) {
   for (const [config, queuedArgs] of [
+    [generalSMS, { ...args, recipient: exampleRecipient }],
     [sending, args],
     [{ ...smsSettings, BRIDGE_ALLOW_SEND: '0' }, args],
     [{ ...smsSettings, BRIDGE_SMS_SHORT_CODE: '55502' }, args],
@@ -1334,11 +1491,11 @@ if (flag === '--swift') {
   const swiftInbox = async () => {
     const enrollment = { owner, ...registration, token: randomBytes(32).toString('base64') }
     const input = { enrollment, time, challenge: randomUUID() }
-    const res = await poll(swift(input), undefined, sending)
+    const res = await poll(swift(input), undefined, generalSMS)
     assert.equal(res.status, 200)
     const packet = await res.text()
     const answer = swift({ ...input, packet })
-    await check(request('/bridge/result', answer, undefined, sending), 204)
+    await check(request('/bridge/result', answer, undefined, generalSMS), 204)
   }
   asleep = swiftInbox
   assert.deepEqual(success(await callInbox('status', {})).data, { ...reviewFlags, writes_enabled: false })
@@ -1349,6 +1506,17 @@ if (flag === '--swift') {
   assert.deepEqual(draft.recipients, [exampleRecipient])
   assert.ok(draft.expires_at > time)
   console.log('PASS authenticated Swift draft with fixture-only destination')
+  for (const args of [proposal, phoneProposal, { short_code: '004321', text: exampleText }]) {
+    asleep = swiftInbox
+    const { source, data } = success(await callInbox('sms_draft', args, owner, generalSMS))
+    assert.equal(source, 'SMS')
+    assert.equal(data.text, args.text)
+    assert.equal(data.short_code, args.short_code)
+    assert.equal(data.recipient, args.short_code ? undefined : exampleRecipient)
+    assert.equal(data.confirmation_name, args.contact)
+    assert.ok(data.draft_id && data.expires_at > time)
+  }
+  console.log('PASS authenticated Swift SMS drafts by name, phone number and short code')
   const received = {
     id: 13,
     chat_id: 5,

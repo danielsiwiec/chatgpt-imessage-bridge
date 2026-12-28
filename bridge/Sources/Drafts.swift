@@ -14,7 +14,18 @@ final class DraftBook {
         let guid: String
         let account: String
         var source: Source?
-        var smsCode: String?
+        struct SMS: Equatable {
+            // Contact identity stays in memory. A renamed or replaced card
+            // invalidates an old draft even if its number has not changed.
+            struct Identity: Equatable {
+                let identifier: String
+                let name: String
+            }
+            let address: String
+            var contact: Identity?
+            var field: String { address.hasPrefix("+") ? "recipient" : "short_code" }
+        }
+        var sms: SMS?
 
         static func snapshot(
             _ value: Object, for target: Object,
@@ -45,16 +56,19 @@ final class DraftBook {
     private var drafts: [String: Draft] = [:]
     private let now: () -> Int64
     private let lookup: (Object) throws -> Route
+    private let lookupSMS: (Object) throws -> Route
     private let attempt: (Route, String, Int64) throws -> Bool
 
     enum Failure: Error { case ambiguous, missing, unavailable, invalid }
 
     init(
         clock: @escaping () -> Int64, lookup: @escaping (Object) throws -> Route,
+        lookupSMS: @escaping (Object) throws -> Route = { _ in throw Failure.invalid },
         attempt: @escaping (Route, String, Int64) throws -> Bool
     ) {
         now = clock
         self.lookup = lookup
+        self.lookupSMS = lookupSMS
         self.attempt = attempt
     }
     private func fresh() -> String { UUID().uuidString.lowercased() }
@@ -108,25 +122,61 @@ final class DraftBook {
             else { throw Failure.invalid }
         }
     }
-    // Enrollment pins one literal short code. Never normalize codes as phone numbers.
-    static func allowedSMS(_ code: String) -> Bool {
-        guard code.utf8.count == 5, code.utf8.allSatisfy({ (48...57).contains($0) }),
-            let file = Bundle.main.resourceURL?.appendingPathComponent("sms-short-code"),
-            let pin = try? Data(contentsOf: file)
-        else { return false }
-        return pin == Data(code.utf8) || pin == Data((code + "\n").utf8)
+
+    // Signed installations opt in to either general SMS or a single legacy
+    // code. Missing, conflicting or malformed settings never broaden access.
+    enum SMSPolicy: Equatable {
+        case disabled, general, pinned(String)
+
+        static func read(_ resources: URL?) -> SMSPolicy {
+            guard let resources,
+                let files = try? FileManager.default.contentsOfDirectory(atPath: resources.path)
+            else { return .disabled }
+            let general = files.contains("allow-sms")
+            let pinned = files.contains("sms-short-code")
+            guard general != pinned,
+                let raw = try? Data(contentsOf: resources.appendingPathComponent(
+                    general ? "allow-sms" : "sms-short-code"))
+            else { return .disabled }
+            let value = String(decoding: raw.last == 10 ? raw.dropLast() : raw, as: UTF8.self)
+            if general { return value == "1" ? .general : .disabled }
+            guard value.utf8.count == 5, value.utf8.allSatisfy({ (48...57).contains($0) })
+            else { return .disabled }
+            return .pinned(value)
+        }
     }
 
-    private func verified(_ target: Object) throws -> Route {
-        let r = try lookup(target)
-        if let code = target["short_code"] as? String {
-            guard target.count == 1, Self.allowedSMS(code), r.smsCode == code, r.participants == [code],
-                r.guid.isEmpty, r.source == nil, (1...254).contains(r.account.utf8.count),
-                r.account.utf8.allSatisfy({ (33...126).contains($0) })
+    static var smsPolicy: SMSPolicy { SMSPolicy.read(Bundle.main.resourceURL) }
+
+    static func allowedSMS(_ address: String) -> Bool {
+        switch smsPolicy {
+        case .disabled: return false
+        case .pinned(let code): return address == code
+        case .general:
+            if address.hasPrefix("+") { return !address.contains("@") && handle(address) }
+            return (4...6).contains(address.utf8.count) && address.utf8.allSatisfy { (48...57).contains($0) }
+        }
+    }
+
+    private func verified(_ target: Object, sms: Bool) throws -> Route {
+        if sms {
+            let r = try lookupSMS(target)
+            guard target.count == 1, let route = r.sms, Self.allowedSMS(route.address),
+                r.participants == [route.address], r.guid.isEmpty, r.source == nil,
+                (1...254).contains(r.account.utf8.count), r.account.utf8.allSatisfy({ (33...126).contains($0) })
             else { throw Failure.invalid }
+            if target["contact"] is String {
+                guard route.field == "recipient", let card = route.contact,
+                    !card.identifier.isEmpty, !card.name.isEmpty
+                else { throw Failure.invalid }
+            } else {
+                guard route.contact == nil, target[route.field] as? String == route.address
+                else { throw Failure.invalid }
+            }
             return r
         }
-        guard r.smsCode == nil else { throw Failure.invalid }
+        let r = try lookup(target)
+        guard r.sms == nil else { throw Failure.invalid }
         try Self.validateTarget(target, r.participants, r.guid, r.source)
         guard r.account.range(of: #"\A[A-Za-z0-9._@+-]{1,254}\z"#, options: .regularExpression) != nil
         else { throw Failure.invalid }
@@ -142,13 +192,13 @@ final class DraftBook {
             var target = args
             guard let body = target.removeValue(forKey: "text") as? String else { return invalid }
             do {
-                let route = try verified(target)
+                let route = try verified(target, sms: op == "sms_draft")
                 guard now() < deadline else { return expired }
                 let id = fresh()
                 let expiry = now() + 180000
                 drafts[id] = Draft(destination: target, text: body, route: route, expires: expiry)
-                if let code = route.smsCode {
-                    return ["draft_id": id, "expires_at": expiry, "short_code": code, "text": body]
+                if let sms = route.sms {
+                    return ["draft_id": id, "expires_at": expiry, sms.field: sms.address, "text": body]
                 }
                 return ["draft_id": id, "expires_at": expiry, "recipients": route.participants, "text": body]
             } catch Failure.ambiguous { return ["error": "ambiguous_recipient"] } catch Failure.missing {
@@ -164,14 +214,16 @@ final class DraftBook {
         else { return expired }
         guard let text = args["text"] as? String, d.text.utf8.elementsEqual(text.utf8)
         else { return ["status": "blocked"] }
-        if let code = d.route.smsCode {
-            guard op == "submit_sms", args["short_code"] as? String == code else { return ["status": "blocked"] }
+        if let sms = d.route.sms {
+            guard op == "submit_sms", args[sms.field] as? String == sms.address
+            else { return ["status": "blocked"] }
         } else {
             guard op == "submit_draft", args["recipients"] as? [String] == d.route.participants
             else { return ["status": "blocked"] }
         }
         let end = min(d.expires, deadline)
-        guard let live = try? verified(d.destination), live == d.route, now() + 500 < end
+        guard let live = try? verified(d.destination, sms: op == "submit_sms"),
+            live == d.route, now() + 500 < end
         else { return ["status": "blocked"] }
         do {
             return ["status": try attempt(live, d.text, end) ? "submitted" : "blocked"]
