@@ -12,7 +12,7 @@ Run `./scripts/test.sh` from the repository root. On macOS this includes Swift i
 
 ## 2. Create the private Site
 
-Use the Sites publishing workflow with a new **owner-only** project. Choose **iMessage** as the plugin name. A suggested description is “Sync iMessage and SMS conversations with ChatGPT on demand. Check recent messages, search threads and review outgoing iMessages or SMS when enabled.”
+Use the Sites publishing workflow with a new **owner-only** project. Choose **iMessage** as the plugin name. A suggested description is “Sync iMessage and SMS/MMS, open attachments and watch for replies. Check recent messages, search threads and review outgoing iMessages or SMS when enabled.”
 
 1. Use the contents of [relay/](../relay) as the Site source root. Copy the hidden `.openai` directory too. Preserve the project ID assigned by Sites.
 2. In the private project, use `.openai/hosting.example.json` as a guide for `.openai/hosting.json`. Set `project_id` to the assigned value, `capabilities` to `["mcp"]`, `d1` to `"DB"` and `r2` to `null`. Omit `static`. Keep the actual manifest in the private Site source only. If copying ignore rules, check that Sites can track this manifest.
@@ -47,7 +47,7 @@ import subprocess
 device = json.loads(subprocess.check_output(["./scripts/bridge", "generate-device"]))
 ```
 
-Use the native Sites secret controls to set `BRIDGE_OWNER` and `BRIDGE_DEVICE`. Publish again to refresh the tool list. The `/setup` route now rejects requests. The relay exposes six read tools. Keep access restricted to the owner. If your Site does not provide the service credential, stop at this step. The Mac cannot poll using your browser login.
+Use the native Sites secret controls to set `BRIDGE_OWNER` and `BRIDGE_DEVICE`. Publish again to refresh the tool list. The `/setup` route now rejects requests. The relay exposes eight read tools plus watch creation and cancellation. Keep access restricted to the owner. If your Site does not provide the service credential, stop at this step. The Mac cannot poll using your browser login.
 
 ## 4. Install the app
 
@@ -123,3 +123,9 @@ In a fresh chat, ask ChatGPT to [prepare an SMS](tools.md#reviewing-an-sms) and 
 - **Messages unavailable** — Check `./scripts/bridge status`, the active desktop account, network, clock and exact Site origin. Only one request can be active at a time. Repeat a read after the previous request ends.
 - **Names missing** — Check the contact in the Mac’s Contacts app and grant full Contacts access. Ambiguous or incomplete matches can remain masked.
 - **Sending blocked** — Check both opt-ins, Messages, Automation and the conversation’s participants. A changed route requires a new draft and review. After a timeout or uncertain outcome, inspect Messages before taking further action.
+
+## Upgrading to files and reply watches
+
+Update both the signed Mac app and the private relay. Publish the new watches migration alongside the original schema. Keep the existing installation secrets, project and user binding. Full Disk Access is needed for the local attachment directory. Sending uses the existing Messages automation grant and service settings. Start a fresh ChatGPT conversation after tool discovery refreshes.
+
+For a private check, prepare a short text file for your own iMessage address. Verify its name and size and explicitly approve the send. Open the returned message and attachment IDs using `read_attachment`. To test background waiting without sending anything else, start `await_reply` after that message, inspect it with `check_reply` and stop it with `cancel_reply`. Use a chat where you are comfortable sharing any incoming reply with ChatGPT.

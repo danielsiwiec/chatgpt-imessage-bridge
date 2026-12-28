@@ -73,11 +73,11 @@ private func post(_ origin: URL, _ path: String, _ body: Data, _ device: Enrollm
     let (bytes, response) = try await session.bytes(for: request)
     guard let http = response as? HTTPURLResponse else { throw BridgeError.invalid }
     if http.statusCode == 204 { return nil }
-    guard http.statusCode == 200, path == "poll", response.expectedContentLength <= 65536
+    guard http.statusCode == 200, path == "poll", response.expectedContentLength <= 2_150_000
     else { throw BridgeError.unavailable }
     var data = Data()
     for try await byte in bytes {
-        guard data.count < 65536 else { throw BridgeError.invalid }
+        guard data.count < 2_150_000 else { throw BridgeError.invalid }
         data.append(byte)
     }
     return data
@@ -104,13 +104,13 @@ private func readLocal(_ op: String, _ args: Object) throws -> Object {
     guard body.count <= 4096 else { throw BridgeError.invalid }
     try process.run()
     let timeout = DispatchWorkItem { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
-    DispatchQueue.global().asyncAfter(deadline: .now() + 5, execute: timeout)
+    DispatchQueue.global().asyncAfter(deadline: .now() + (op == "await_reply" ? 7.5 : 5), execute: timeout)
     defer { timeout.cancel() }
     try stdinPipe.fileHandleForWriting.write(contentsOf: body)
     try stdinPipe.fileHandleForWriting.close()
     let output = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
-    guard output.count <= 32768, process.terminationReason == .exit else { throw BridgeError.unavailable }
+    guard output.count <= (op == "attachment_chunk" ? 1_150_000 : 32768), process.terminationReason == .exit else { throw BridgeError.unavailable }
     var reply = try object(output)
     if process.terminationStatus != 0 && reply["error"] == nil { throw BridgeError.unavailable }
     if op == "status" {
@@ -216,6 +216,15 @@ private func attemptMessage(_ route: DraftBook.Route, _ text: String, _ deadline
     }
 }
 
+private func attemptFile(_ route: DraftBook.Route, _ file: URL, _ deadline: Int64) throws -> Bool {
+    guard sendingEnabled, ownerActive(), MessagesAdapter.permissionGranted(), nowMillis() < deadline
+    else { return false }
+    return try DispatchQueue.main.sync {
+        guard ownerActive() else { return false }
+        return try MessagesAdapter.submitFile(route, file: file, deadline: deadline)
+    }
+}
+
 private func runLoopAgent(_ origin: URL, _ endpoint: Enrollment) async {
     let config = URLSessionConfiguration.ephemeral
     config.urlCache = nil
@@ -234,7 +243,9 @@ private func runLoopAgent(_ origin: URL, _ endpoint: Enrollment) async {
     var failures = 0
     let drafts = sendingEnabled
         ? DraftBook(clock: nowMillis, lookup: lookupRoute, lookupSMS: lookupSMSRoute,
-            smsReceipt: { try readLocal("sms_receipt", $0) }, attempt: attemptMessage)
+            smsReceipt: { try readLocal("sms_receipt", $0) },
+            fileRead: { try readLocal("attachment_receipt", $0) },
+            fileAttempt: attemptFile, attempt: attemptMessage)
         : nil
     while !Task.isCancelled {
         drafts?.prune()

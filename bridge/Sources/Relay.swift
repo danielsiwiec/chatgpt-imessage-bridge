@@ -87,7 +87,7 @@ struct Enrollment {
         value["owner"] = owner
         value["device"] = device
         let body = try JSONSerialization.data(withJSONObject: value, options: .withoutEscapingSlashes)
-        guard body.count <= 46080,
+        guard body.count <= Self.plainLimit(kind, fields),
             let sealed = try AES.GCM.seal(
                 body, using: key, authenticating: Data(("imessage-bridge/1/" + kind).utf8)
             ).combined
@@ -95,12 +95,25 @@ struct Enrollment {
         return sealed.base64EncodedData()
     }
 
+    // Only file operations may use the larger encrypted packet budget.
+    // The assignment contains a second, independently sealed base64 job.
+    private static func plainLimit(_ kind: String, _ fields: Object) -> Int {
+        if kind == "assignment" { return 1_600_000 }
+        if kind == "job" && fields["op"] as? String == "file_draft" { return 1_150_000 }
+        if kind == "result", let data = fields["data"] as? Object, data["data_base64"] is String {
+            return 1_150_000
+        }
+        return 46080
+    }
+
     func open(_ kind: String, _ packet: Data) throws -> Object {
-        guard packet.count <= 65536, let raw = Data(base64Encoded: packet) else { throw BridgeError.invalid }
+        let maximum = kind == "assignment" ? 2_150_000 : (kind == "job" || kind == "result" ? 1_600_000 : 65536)
+        guard packet.count <= maximum, let raw = Data(base64Encoded: packet) else { throw BridgeError.invalid }
         let box = try AES.GCM.SealedBox(combined: raw)
         let data = try AES.GCM.open(box, using: key, authenticating: Data(("imessage-bridge/1/" + kind).utf8))
         let fields = try object(data)
-        guard fields["owner"] as? String == owner, fields["device"] as? String == device
+        guard data.count <= Self.plainLimit(kind, fields),
+            fields["owner"] as? String == owner, fields["device"] as? String == device
         else { throw BridgeError.invalid }
         return fields
     }
@@ -138,6 +151,17 @@ struct Enrollment {
     }
 
     static func validInbox(_ op: String, _ args: Object) -> Bool {
+        if op == "await_reply" {
+            guard Set(args.keys).isSubset(of: ["service", "after_id", "chat_id", "wait_ms"]),
+                let service = args["service"] as? String, ["imessage","sms"].contains(service),
+                FileContract.number(args["wait_ms"], 0...5500) != nil,
+                args["chat_id"] != nil || args["after_id"] != nil
+            else { return false }
+            return ["chat_id","after_id"].allSatisfy { args[$0] == nil || positiveID(args[$0]) != nil }
+        }
+        if ["attachment_chunk", "file_draft", "submit_file"].contains(op) {
+            return FileContract.valid(op, args)
+        }
         if op == "sms_draft" || op == "submit_sms" {
             guard let text = args["text"] as? String, DraftBook.validText(text) else { return false }
             if op == "sms_draft" {
@@ -270,6 +294,7 @@ struct Enrollment {
         }
         let sms = args["service"] as? String == "sms"
         var messageFields: Set<String> = ["id", "from_me", "text", "sent_at", "unread", "sender", "sender_name"]
+        messageFields.formUnion(["attachments", "attachments_truncated"])
         if sms { messageFields.formUnion(["service", "send_status"]) }
         if !grouped { messageFields.formUnion(["chat_id", "chat_name", "peer"]) }
         var chats = Set<Int64>()
@@ -299,7 +324,8 @@ struct Enrollment {
                 }
                 message = row
             }
-            guard Set(message.keys).isSubset(of: messageFields),
+            guard FileContract.validMetadata(message),
+                Set(message.keys).isSubset(of: messageFields),
                 !sms || message["service"] as? String == "sms",
                 let id = positiveID(message["id"]), messages.insert(id).inserted,
                 let mine = message["from_me"] as? NSNumber, CFGetTypeID(mine) == CFBooleanGetTypeID(),
@@ -347,8 +373,35 @@ struct Enrollment {
         var result: Object = ["ticket": ticket, "deadline": deadline]
         do {
             let reply: Object
-            if ["draft", "submit_draft", "sms_draft", "submit_sms"].contains(op) {
+            if ["draft", "submit_draft", "sms_draft", "submit_sms", "file_draft", "submit_file"].contains(op) {
                 reply = drafts?.execute(op, args, deadline: deadline) ?? ["error": "scope_disabled"]
+            } else if op == "await_reply" {
+                var query = args
+                // Reserve time for the signed reply and transport, even when
+                // an assignment has already spent part of its life in transit.
+                let budget = deadline - now() - 1900
+                guard budget >= 0, let requested = FileContract.number(args["wait_ms"], 0...5500)
+                else { throw BridgeError.unavailable }
+                query["wait_ms"] = min(requested, Int(budget))
+                reply = try read(op, query)
+                if reply["error"] == nil {
+                    var page = reply
+                    guard let anchor = Self.positiveID(page.removeValue(forKey: "anchor_id")),
+                        args["after_id"] == nil || anchor == Self.positiveID(args["after_id"]),
+                        let rows = page["messages"] as? [Object], rows.count <= 1
+                    else { throw BridgeError.invalid }
+                    if let first = rows.first {
+                        guard let next = Self.positiveID(first["id"]), next > anchor,
+                            Self.positiveID(first["chat_id"]) != nil else { throw BridgeError.invalid }
+                    }
+                    query["direction"] = "received"
+                    query["limit"] = 1
+                    try Self.validateInboxPage("recent", query, page)
+                }
+            } else if op == "attachment_chunk" {
+                reply = try read(op, args)
+                guard reply["error"] != nil || FileContract.validChunk(reply, args)
+                else { throw BridgeError.invalid }
             } else if op == "status" {
                 reply = try read(op, args)
             } else {

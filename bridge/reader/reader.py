@@ -49,6 +49,24 @@ def request(payload, db, resources):
             else:
                 from database import status
             return status(db)
+        if op == "await_reply":
+            if __package__:
+                from .await_reply import await_reply
+            else:
+                from await_reply import await_reply
+            return await_reply(db, args, resources)
+        if op == "attachment_chunk":
+            if __package__:
+                from .attachments import attachment_chunk
+            else:
+                from attachments import attachment_chunk
+            return attachment_chunk(db, args)
+        if op == "attachment_receipt":
+            if __package__:
+                from .attachment_receipt import attachment_receipt
+            else:
+                from attachment_receipt import attachment_receipt
+            return attachment_receipt(db, args)
         if op == "sms_receipt":
             if __package__:
                 from .sms_receipt import sms_receipt

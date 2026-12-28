@@ -1,6 +1,6 @@
 # ChatGPT iMessage Bridge
 
-Sync iMessage and SMS conversations with ChatGPT on demand. Ask for your latest text, catch up on a conversation, or search for something someone sent you. An optional reply workflow lets you review a draft in ChatGPT and send it through Messages on your Mac.
+Sync iMessage and SMS/MMS conversations with ChatGPT on demand. Open attachments, send files or watch for a reply while you keep working. Ask for your latest text, catch up on a conversation, or search for something someone sent you. An optional reply workflow lets you review a draft in ChatGPT and send it through Messages on your Mac.
 
 **[Set up the plugin](docs/setup.md) · [Explore the tools](docs/tools.md) · [Understand the privacy model](SECURITY.md)**
 
@@ -17,6 +17,9 @@ Sync iMessage and SMS conversations with ChatGPT on demand. Ask for your latest 
 | “Find the message about the train tickets.” | Matching texts with senders and timestamps |
 | “Draft a reply to Alex saying I’ll be there at six.” | An unsent draft addressed to Alex, when sending is enabled and the name matches one person |
 | “Prepare an SMS to Alex saying the train is late. Leave it unsent.” | An SMS draft when SMS is enabled and Alex has one matching phone number |
+| “Open the photo Alex just sent me.” | A photo from the selected message, if downloaded on the Mac |
+| “Prepare this PDF for Alex by iMessage.” | An unsent file draft with the recipient, file name and size |
+| “Watch for a reply to my last message to Alex for five minutes.” | A background watch you can check or cancel |
 
 The first three requests each have a one-call path through `recent_messages`. If more than one conversation matches a name, the plugin can ask which one you mean.
 
@@ -31,7 +34,7 @@ flowchart LR
     C -.->|Optional replies| F[Messages app]
 ```
 
-Messages on the Mac supplies the conversation history. The bridge runs at login, makes outbound requests, and fetches a bounded result when you ask. It needs no inbound port or public address on the Mac. The relay keeps a single encrypted request slot. It does not maintain a copy of your inbox.
+Messages on the Mac supplies the conversation history. The bridge runs at login, makes outbound requests, and fetches a bounded result when you ask. It needs no inbound port or public address on the Mac. The relay keeps a single encrypted foreground request slot. [Background reply watches](docs/tools.md#watching-for-a-reply) use separate encrypted records that expire automatically.
 
 **Requested content enters ChatGPT.** The relay also processes plaintext while handling a request. The local reader masks addresses and hides some sensitive texts, but it can miss private information. Draft tool results include exact recipient addresses even when ChatGPT confirms a recipient by name alone.
 
@@ -60,7 +63,9 @@ You can also [enable SMS sending](docs/setup.md#optional-sms) for saved contacts
 ## Scope
 
 - One active macOS user, one private relay and one enrolled Mac. The Mac must be awake, online and logged in.
-- Reads cover iMessage and SMS texts. Ask for SMS explicitly to see synced replies. SMS sending supports one recipient at a time. Attachments, reactions, edits, deletions and group creation are outside this plugin.
+- Reads include iMessage and SMS/MMS attachments. [File sends](docs/tools.md#attachments) support one file per draft, up to 8 MiB for iMessage or 1 MiB for MMS. Carrier support and lower limits may apply. Plain SMS carries text only.
+- Reply watches run for five minutes by default. Automatic callbacks require a compatible ChatGPT client. Other clients can check or cancel a watch by ID.
+- Carrier messaging supports one recipient per send. Reactions, edits, deletions and group creation remain manual.
 - macOS 13 is the app’s build target. Messages uses a private database format and macOS updates can affect reading or routing.
 - The default test suite uses synthetic conversations. It builds and verifies a temporary app on macOS without launching it or touching a live inbox.
 

@@ -12,6 +12,7 @@ if (flag !== undefined && (flag !== '--swift' || !arg))
 
 const sql = new DatabaseSync(':memory:')
 sql.exec(readFileSync(new URL('drizzle/0000_bridge.sql', import.meta.url), 'utf8'))
+sql.exec(readFileSync(new URL('drizzle/0001_watches.sql', import.meta.url), 'utf8'))
 const mailbox = () => sql.prepare('SELECT * FROM bridge_mailbox').get()
 const owner = 'fixture-owner-091'
 const device = randomUUID()
@@ -352,6 +353,12 @@ const publicNames = {
   search: 'search_imessages',
   draft: 'prepare_imessage',
   submit_draft: 'send_imessage',
+  attachment_chunk: 'read_attachment',
+  await_reply: 'await_reply',
+  check_reply: 'check_reply',
+  cancel_reply: 'cancel_reply',
+  file_draft: 'prepare_attachment',
+  submit_file: 'send_attachment',
 }
 const smsNames = { sms_draft: 'prepare_sms', submit_sms: 'send_sms' }
 // The fixtures describe the expected private job. Both views use the same
@@ -366,6 +373,42 @@ for (const op of Object.keys(publicNames))
   error(await call(op, {}, owner, sending), 'invalid_or_disabled_operation')
 error(await call('conversations', {}, owner, sending), 'invalid_or_disabled_operation')
 for (const t of catalog.tools) {
+  if (t.name === 'check_reply' || t.name === 'cancel_reply') {
+    assert.equal(t.annotations.readOnlyHint, t.name === 'check_reply')
+    assert.deepEqual(t.inputSchema.required, ['watch_id'])
+    assert.equal(t.inputSchema.properties.watch_id.format, 'uuid')
+    continue
+  }
+  if (t.name === 'await_reply') {
+    assert.ok(!t.annotations.readOnlyHint && !t.annotations.destructiveHint && !t.annotations.openWorldHint)
+    assert.deepEqual(Object.keys(t.inputSchema.properties).sort(), ['after_id', 'chat_id', 'service', 'timeout_seconds'])
+    assert.deepEqual(t.inputSchema.properties.timeout_seconds, { type: 'integer', minimum: 1, maximum: 900, default: 300 })
+    assert.match(t.description, /explicitly asks to wait/)
+    assert.match(t.description, /Never send or resend/)
+    continue
+  }
+  if (t.name.endsWith('_attachment')) {
+    const reading = t.name === 'read_attachment'
+    const sendingFile = t.name === 'send_attachment'
+    assert.equal(t.annotations.readOnlyHint, reading)
+    assert.equal(t.annotations.destructiveHint, sendingFile)
+    assert.equal(t.annotations.openWorldHint, sendingFile)
+    assert.equal(t.inputSchema.additionalProperties, false)
+    assert.ok(t.inputSchema.required.includes('service'))
+    if (reading) {
+      assert.deepEqual(t.inputSchema.required, ['service', 'message_id', 'attachment_id'])
+    } else {
+      for (const part of ['confirmation_name alone', 'explicit yes', 'without review', 'Never retry'])
+        assert.ok(t.description.includes(part))
+      if (!sendingFile) {
+        assert.deepEqual(t._meta['openai/fileParams'], ['file'])
+        const file = t.inputSchema.properties.file
+        assert.deepEqual(Object.keys(file.properties).sort(), ['download_url', 'file_id', 'file_name', 'mime_type'])
+        assert.deepEqual(file.required, ['download_url', 'file_id'])
+      }
+    }
+    continue
+  }
   if (t.name === 'send_imessage' || t.name === 'prepare_imessage') {
     if (t.name === 'prepare_imessage') {
       assert.match(t.description, /pass contact directly/)
@@ -436,9 +479,9 @@ for (const t of catalog.tools) {
 }
 assert.deepEqual((await rpc('initialize', {}, '', sending)).serverInfo, {
   name: 'imessage',
-  version: '3.0.0',
+  version: '3.1.0',
 })
-assert.deepEqual((await rpc('server/discover', {}, '', sending)).capabilities, { tools: {} })
+assert.deepEqual((await rpc('server/discover', {}, '', sending)).capabilities, { tools: {}, events: {} })
 assert.deepEqual(await rpc('ping', {}, '', sending), {})
 await check(
   request('/mcp', JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }), '', sending),
@@ -660,7 +703,7 @@ for (const payload of ['{', 'x'.repeat(16385)]) {
 
 for (const flag of [undefined, null, 1, true, 'yes', 'true', '0', ' 1']) {
   const restricted = { BRIDGE_ALLOW_SEND: flag }
-  assert.deepEqual((await rpc('tools/list', {}, '', restricted)).tools, catalog.tools.slice(0, 6))
+  assert.deepEqual((await rpc('tools/list', {}, '', restricted)).tools, catalog.tools.slice(0, 10))
   error(await call('prepare_imessage', proposal, owner, restricted), 'invalid_or_disabled_operation')
   error(await call('send_imessage', submission, owner, restricted), 'invalid_or_disabled_operation')
 }
@@ -792,13 +835,13 @@ const smsOperations = [
   ['submit_sms', smsSubmission],
 ]
 const smsCatalog = await rpc('tools/list', {}, '', smsSettings, installed)
-assert.deepEqual(smsCatalog.tools.slice(0, 8), catalog.tools)
+assert.deepEqual(smsCatalog.tools.slice(0, 14), catalog.tools)
 assert.deepEqual(
-  smsCatalog.tools.slice(8).map((t) => t.name),
+  smsCatalog.tools.slice(14).map((t) => t.name),
   Object.values(smsNames),
 )
 assert.ok(!JSON.stringify(smsCatalog).includes(code))
-for (const t of smsCatalog.tools.slice(8)) {
+for (const t of smsCatalog.tools.slice(14)) {
   const submits = t.name === 'send_sms'
   const expected = Object.keys(submits ? smsSubmission : smsProposal).sort()
   assert.deepEqual(Object.keys(t.inputSchema.properties).sort(), expected)
@@ -846,7 +889,7 @@ for (const value of malformedCodes) {
 }
 for (const value of [undefined, 1, '0', 'true']) {
   const config = { ...smsSettings, BRIDGE_ALLOW_SEND: value }
-  assert.deepEqual((await rpc('tools/list', {}, '', config)).tools, catalog.tools.slice(0, 6))
+  assert.deepEqual((await rpc('tools/list', {}, '', config)).tools, catalog.tools.slice(0, 10))
   for (const [op, args] of smsOperations)
     error(await callInbox(op, args, owner, config), 'invalid_or_disabled_operation')
 }
@@ -957,11 +1000,11 @@ const phoneOperations = [
   ['submit_sms', phoneSubmission],
 ]
 const generalCatalog = await rpc('tools/list', {}, '', generalSMS, installed)
-assert.deepEqual(generalCatalog.tools.slice(0, 8), catalog.tools)
+assert.deepEqual(generalCatalog.tools.slice(0, 14), catalog.tools)
 assert.deepEqual((await rpc('tools/list', {}, '', { ...generalSMS, BRIDGE_SMS_SHORT_CODE: 'off' }, installed)).tools, generalCatalog.tools)
 assert.deepEqual((await rpc('tools/list', {}, '', { ...sending, BRIDGE_SMS_SHORT_CODE: 'off' }, installed)).tools, catalog.tools)
-assert.deepEqual(generalCatalog.tools.slice(8).map((t) => t.name), Object.values(smsNames))
-for (const t of generalCatalog.tools.slice(8)) {
+assert.deepEqual(generalCatalog.tools.slice(14).map((t) => t.name), Object.values(smsNames))
+for (const t of generalCatalog.tools.slice(14)) {
   const submits = t.name === 'send_sms'
   const { properties, required, additionalProperties } = t.inputSchema
   assert.equal(additionalProperties, false)
@@ -1486,8 +1529,10 @@ const countPoll = {
   reads: 0,
   writes: 0,
   prepare(query) {
-    if (query.startsWith('SELECT')) this.reads++
-    else this.writes++
+    if (query.includes('_poll_guard')) {
+      if (query.startsWith('SELECT')) this.reads++
+      else this.writes++
+    }
     return DB.prepare(query)
   },
 }
@@ -1624,6 +1669,285 @@ assert.equal(mailbox(), undefined)
 console.log(
   'PASS bounded long poll, delayed job, cancellation, stale and concurrent poll rejection, ten-second timeout',
 )
+
+// A simulated app sees only authenticated file bytes and an exact selector.
+// The temporary download URL and the ChatGPT file ID stay at the relay.
+const medium = 'imessage'
+const fileText = Buffer.from('Attachment example 🌳\n')
+const fileArgs = {
+  service: medium, contact: 'Alex', file_name: 'Notes.txt', data_base64: fileText.toString('base64'),
+}
+const fileHash = async (data) => Buffer.from(await crypto.subtle.digest('SHA-256', data)).toString('hex')
+const pending = {
+  service: medium, draft_id: randomUUID(), file_name: fileArgs.file_name,
+  size: fileText.length, sha256: await fileHash(fileText), recipients: [exampleRecipient],
+}
+const checked = { message_id: 117, attachment_id: 6 }
+const selector = { service: medium, ...checked }
+const linkedFile = { name: fileArgs.file_name, size: fileText.length, mime_type: 'text/plain' }
+const part = { ...linkedFile, offset: 0, data_base64: fileArgs.data_base64 }
+
+function fileAnswer(op, respond, settings = sending) {
+  asleep = async () => {
+    const row = mailbox()
+    assertPrivate()
+    assert.ok(!row.packet.includes('download_url') && !row.packet.includes(fileArgs.data_base64))
+    const proof = inboxPollPacket()
+    const res = await poll(proof, undefined, settings)
+    assert.equal(res.status, 200)
+    const envelope = await res.text()
+    assert.ok(envelope.length <= 2150000 && row.packet.length <= 1600000)
+    const assignment = open('assignment', envelope)
+    assert.equal(assignment.challenge, open('poll', proof).challenge)
+    assert.equal(assignment.packet, row.packet)
+    const job = open('job', assignment.packet)
+    assert.equal(job.op, op)
+    assert.equal(mailbox().state, 'claimed')
+    const reply = await respond(job.args)
+    await check(submit(seal('result', answer(job, reply))), 204)
+  }
+}
+const recentAttachment = async (attachments) =>
+  inboxResponse('recent', {}, { data: { messages: [{ ...incomingRow, attachments }], truncated: false } })
+const metadata = { ...linkedFile, id: checked.attachment_id }
+assert.deepEqual(success(await recentAttachment([metadata])).data.messages[0].attachments, [metadata])
+for (const invalid of [[], [metadata, metadata], [{ ...metadata, path: 'unsafe' }],
+    [{ ...metadata, name: '../file.txt' }], [{ ...metadata, mime_type: 'bad type' }]])
+  error(await recentAttachment(invalid), 'messages_unavailable')
+const withPreview = { ...direct, preview: { ...preview, attachments: [metadata], attachments_truncated: true } }
+const previewFiles = await inboxResponse('conversations', {}, { data: { chats: [withPreview], truncated: false } })
+assert.deepEqual(success(previewFiles).data.messages[0].attachments, [metadata])
+
+const beforeFiles = jobCount()
+for (const op of ['prepare_attachment', 'send_attachment', 'read_attachment'])
+  error(await call(op, {}, 'another-viewer', generalSMS), 'owner_required')
+for (const params of [
+  { ...fileArgs, recipient: exampleRecipient }, { ...fileArgs, service: undefined },
+  { ...fileArgs, data_base64: 'oops!!!' }, { ...fileArgs, file_name: '../notes.txt' },
+  { ...fileArgs, file_name: 'notes.command' }, { ...fileArgs, file_name: 'notes\u202e.txt' },
+  { ...fileArgs, service: 'sms', file_name: 'notes.jpg' }, { ...fileArgs, text: 'caption' },
+  { ...fileArgs, file: { download_url: 'https://files.oaiusercontent.com/file', file_id: 'file' } },
+]) error(await call('prepare_attachment', params, owner, sending))
+for (const params of [{ ...pending, skip_review: true }, { ...pending, sha256: 'bad' },
+    { ...pending, size: 0 }, { ...pending, recipients: ['…0123'] }, { ...pending, service: 'sms' }])
+  error(await call('send_attachment', params, owner, generalSMS), 'invalid_or_disabled_operation')
+for (const params of [{ ...selector, offset: 0 }, { ...selector, service: 'any' }, { ...selector, message_id: 0 }])
+  error(await call('read_attachment', params), 'invalid_or_disabled_operation')
+error(await call('send_attachment', pending), 'invalid_or_disabled_operation')
+error(await call('prepare_attachment', fileArgs), 'invalid_or_disabled_operation')
+assert.equal(jobCount(), beforeFiles)
+
+fileAnswer('file_draft', (args) => {
+  assert.deepEqual(args, { ...fileArgs, size: fileText.length, sha256: pending.sha256, offset: 0, upload_id: args.upload_id })
+  return { data: { ...pending, expires_at: time + 180000 } }
+})
+const staged = success(await call('prepare_attachment', fileArgs, owner, sending)).data
+assert.deepEqual(staged, { ...pending, confirmation_name: 'Alex', expires_at: time + 180000 })
+for (const tampered of [{ ...pending, size: 55 }, { ...pending, sha256: '0'.repeat(64) }, { ...pending, path: 'unsafe' }]) {
+  fileAnswer('file_draft', () => ({ data: { ...tampered, expires_at: time + 180000 } }))
+  error(await call('prepare_attachment', fileArgs, owner, sending), 'attachment_unavailable')
+}
+const sentFile = { status: 'sent', ...checked }
+assert.deepEqual(success(await inboxResponse('submit_file', pending, { data: sentFile })).data, sentFile)
+for (const data of [{ status: 'sent' }, { ...sentFile, path: 'unsafe' }, { status: 'submitted' }])
+  error(await inboxResponse('submit_file', pending, { data }), uncertain)
+const beforeTimeout = jobCount()
+error(await call('send_attachment', pending, owner, sending), uncertain)
+assert.equal(jobCount(), beforeTimeout + 1)
+fileAnswer('attachment_chunk', (args) => {
+  assert.deepEqual(args, { ...selector, offset: 0 })
+  return { data: part }
+})
+const opened = await call('read_attachment', selector)
+assert.deepEqual(opened.content[1], { type: 'text', text: fileText.toString() })
+for (const invalid of [{ ...part, size: 1 }, { ...part, offset: 2 }, { ...part, name: '/path' }, { ...part, id: 1 }]) {
+  fileAnswer('attachment_chunk', () => ({ data: invalid }))
+  error(await call('read_attachment', selector), 'attachment_unavailable')
+}
+
+const chunkBytes = 786432
+const multi = Buffer.alloc(chunkBytes + 12, 255)
+const originalFetch = globalThis.fetch
+const file = {
+  file_id: 'file_example', file_name: 'Picture.jpg', mime_type: 'image/jpeg',
+  download_url: 'https://files.oaiusercontent.com/example',
+}
+let downloads = 0
+try {
+  globalThis.fetch = async (url, options) => {
+    downloads++
+    assert.equal(url.href, file.download_url)
+    assert.equal(options.redirect, 'error')
+    assert.equal(options.credentials, 'omit')
+    assert.ok(!options.headers)
+    return new Response(multi)
+  }
+  const route = { service: 'sms', recipient: exampleRecipient }
+  for (const download_url of ['file:///tmp/data', 'http://files.oaiusercontent.com/file',
+      'https://files.oaiusercontent.com.example.invalid/file', 'https://user@files.oaiusercontent.com/file',
+      'https://127.0.0.1/file']) {
+    error(await call('prepare_attachment', { ...route, file: { ...file, download_url } }, owner, generalSMS))
+  }
+  error(await call('prepare_attachment', { ...route, file }, owner, smsSettings))
+  assert.equal(downloads, 0)
+  const largeDraft = { ...pending, service: route.service, size: multi.length, file_name: file.file_name, sha256: await fileHash(multi) }
+  const largeResult = { ...largeDraft, expires_at: time + 180750 }
+  fileAnswer('file_draft', (args) => {
+    const common = {
+      ...route, file_name: file.file_name, size: multi.length, upload_id: args.upload_id, sha256: largeDraft.sha256,
+    }
+    assert.deepEqual(args, { ...common, offset: 0, data_base64: multi.subarray(0, chunkBytes).toString('base64') })
+    fileAnswer('file_draft', (last) => {
+      assert.deepEqual(last, { ...common, offset: chunkBytes, data_base64: multi.subarray(chunkBytes).toString('base64') })
+      return { data: largeResult }
+    }, generalSMS)
+    return { data: { next_offset: chunkBytes } }
+  }, generalSMS)
+  assert.deepEqual(success(await call('prepare_attachment', { ...route, file }, owner, generalSMS)).data, largeResult)
+  assert.equal(downloads, 1)
+  assert.deepEqual(success(await inboxResponse('submit_file', largeDraft, { data: sentFile }, generalSMS)).data, sentFile)
+  const largeSelector = { ...checked, service: route.service }
+  const serve = (offset) => fileAnswer('attachment_chunk', (args) => {
+    assert.deepEqual(args, { ...largeSelector, offset })
+    if (!offset) serve(chunkBytes)
+    return { data: {
+      name: file.file_name, mime_type: file.mime_type, size: multi.length, offset,
+      data_base64: multi.subarray(offset, offset + chunkBytes).toString('base64'),
+    } }
+  })
+  serve(0)
+  const image = await call('read_attachment', largeSelector)
+  assert.deepEqual(image.content[1], { type: 'image', mimeType: file.mime_type, data: multi.toString('base64') })
+} finally {
+  globalThis.fetch = originalFetch
+}
+assert.equal(mailbox(), undefined)
+console.log('PASS scoped attachments, encrypted multi-part transfer, verified file send, no URL or path leakage')
+
+{
+  // Start and check watches without sleeping or occupying the normal mailbox.
+  // Only idle authenticated device polls receive these read-only snapshots.
+  const wait = (args, viewer = owner) => call('await_reply', args, viewer)
+  const start = async (args) => success(await wait(args)).data
+  const statusOf = async (watch_id) => success(await call('check_reply', { watch_id })).data
+  const stop = async (watch_id) => success(await call('cancel_reply', { watch_id })).data
+  const watchRow = (id) => sql.prepare('SELECT * FROM bridge_watches WHERE id=?').get(id)
+  const anchor = { after_id: 99 }
+  const replyPage = { messages: [incomingRow], anchor_id: 99, truncated: false }
+  const noReply = { messages: [], anchor_id: 99, truncated: false }
+  const carrierReply = { ...replyPage, messages: [{ ...incomingRow, service: 'sms' }] }
+  const beforeWait = jobCount()
+  const watchStart = time
+  async function snapshot(expected) {
+    time++
+    assert.equal(mailbox(), undefined)
+    const proof = challenge()
+    const response = await poll(seal('poll', proof))
+    assert.equal(response.status, 200)
+    const assigned = open('assignment', await response.text())
+    assert.equal(assigned.challenge, proof.challenge)
+    const job = open('job', assigned.packet)
+    assert.equal(job.op, 'await_reply')
+    assert.deepEqual(job.args, { service: 'imessage', wait_ms: 0, ...expected })
+    assert.equal(mailbox(), undefined)
+    return (fields, status = 204) => check(submit(seal('result', answer(job, fields))), status)
+  }
+  for (const bad of [
+    {}, { service: 'sms' }, { after_id: -1 }, { ...anchor, service: 'rcs' }, { chat_id: 1.5 },
+    { ...anchor, wait_ms: 5 }, { ...anchor, text: 'not a send' }, { ...anchor, watch_id: randomUUID() },
+    ...[0, 901, 4.5, '5', false].map((timeout_seconds) => ({ ...anchor, timeout_seconds })),
+  ]) error(await wait(bad), 'invalid_or_disabled_operation')
+  error(await wait(anchor, 'another-viewer'), 'owner_required')
+  for (const name of ['check_reply', 'cancel_reply']) {
+    error(await call(name, { watch_id: 'unknown' }), 'invalid_or_disabled_operation')
+    error(await call(name, { watch_id: randomUUID() }), 'watch_not_found')
+    error(await call(name, { watch_id: randomUUID() }, 'another-viewer'), 'owner_required')
+  }
+  const firstWatch = await start({ chat_id: 7, service: 'sms' })
+  assert.equal(firstWatch.status, 'pending')
+  assert.equal(firstWatch.expires_at, time + 300000)
+  assert.deepEqual(await statusOf(firstWatch.watch_id), firstWatch)
+  assert.equal(jobCount(), beforeWait)
+  assert.equal(time, watchStart)
+  assert.equal(mailbox(), undefined)
+  const unchecked = watchRow(firstWatch.watch_id)
+  assert.deepEqual(open('watch', unchecked.packet).selector, { chat_id: 7 })
+  for (const field of [owner, device, '"sms"', 'chat_id', 'after_id'])
+    assert.ok(!JSON.stringify(unchecked).includes(field))
+  const firstSnapshot = await snapshot({ chat_id: 7, service: 'sms' })
+  await firstSnapshot({ data: noReply })
+  await firstSnapshot({ data: noReply }, 409)
+  assert.equal((await statusOf(firstWatch.watch_id)).anchor_id, 99)
+  time += 1000
+  // A foreground call always wins while watches are due.
+  const foreground = success(await inboxResponse('recent', {}, {
+    data: { messages: [incomingRow], truncated: false },
+  }))
+  assert.deepEqual(foreground.data.messages, [incomingRow])
+  const nextSnapshot = await snapshot({ ...anchor, service: 'sms', chat_id: 7 })
+  await nextSnapshot({ data: carrierReply })
+  const received = success(await call('check_reply', { watch_id: firstWatch.watch_id }))
+  assert.equal(received.source, 'SMS')
+  assert.equal(received.data.status, 'received')
+  assert.deepEqual(received.data.messages, carrierReply.messages)
+  assert.ok(!JSON.stringify(watchRow(firstWatch.watch_id)).includes('Fixture text'))
+  assert.equal(watchRow(firstWatch.watch_id).due, null)
+  assert.equal((await stop(firstWatch.watch_id)).status, 'cancelled')
+  assert.ok(!JSON.stringify(open('watch', watchRow(firstWatch.watch_id).packet)).includes('Fixture text'))
+
+  for (const data of [
+    { ...replyPage, anchor_id: 100 }, { ...replyPage, extra: 'ignored' }, carrierReply,
+    { ...replyPage, messages: [incomingRow, incomingRow] },
+    ...[{ id: 99 }, { id: 98 }, { chat_id: 8 }, { chat_id: undefined }, { from_me: true },
+        { send_status: 'delivered' }].map((change) => ({ ...incomingRow, ...change }))
+      .map((row) => ({ ...replyPage, messages: [row] })),
+  ]) {
+    const args = { ...anchor, chat_id: 7 }
+    const { watch_id } = await start(args)
+    const respond = await snapshot(args)
+    await respond({ data }, 403)
+    assert.equal((await statusOf(watch_id)).status, 'pending')
+    await stop(watch_id)
+    await respond({ data: replyPage }, 409)
+  }
+  for (const reason of ['read_failed', 'anchor_not_found', 'invalid_arguments']) {
+    const { watch_id } = await start(anchor)
+    const respond = await snapshot(anchor)
+    await respond({ error: reason })
+    const failed = await statusOf(watch_id)
+    assert.equal(failed.status, 'failed')
+    assert.equal(failed.error, reason)
+    assert.equal(watchRow(watch_id).due, null)
+  }
+  const late = await start({ ...anchor, timeout_seconds: 1 })
+  const lateReply = await snapshot(anchor)
+  time += 1000
+  await lateReply({ data: replyPage }, 409)
+  assert.equal((await statusOf(late.watch_id)).status, 'expired')
+  // Check the simultaneous limit, fair progress and stale ticket rejection.
+  const running = await Promise.all([1, 2, 3, 4].map(() => start({ ...anchor, timeout_seconds: 900 })))
+  assert.equal(new Set(running.map((r) => r.watch_id)).size, 4)
+  error(await wait(anchor), 'watch_limit_reached')
+  const staleReply = await snapshot(anchor)
+  for (let n = 0; n < 3; n++) await (await snapshot(anchor))({ data: noReply })
+  for (const watch of running) {
+    assert.equal(watch.expires_at, time - 4 + 900000)
+    const row = watchRow(watch.watch_id)
+    assert.ok(row.ticket || row.due > time)
+  }
+  time += 9000
+  await staleReply({ data: replyPage }, 409)
+  for (const watch of running) {
+    await stop(watch.watch_id)
+    assert.equal((await stop(watch.watch_id)).status, 'cancelled')
+  }
+  time += 600001
+  await check(poll(inboxPollPacket()), 204)
+  assert.equal(sql.prepare('SELECT count(*) AS n FROM bridge_watches').get().n, 0)
+  assert.equal(jobCount(), beforeWait + 1)
+  assert.equal(mailbox(), undefined)
+  console.log('PASS non-blocking reply watches, pinned anchors, foreground priority, cancellation, expiry and cleanup')
+}
 
 if (flag === '--swift') {
   const swift = (input) => {

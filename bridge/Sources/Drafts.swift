@@ -55,7 +55,12 @@ final class DraftBook {
         let expires: Int64
     }
     private var drafts: [String: Draft] = [:]
-    private let now: () -> Int64
+    var upload: Upload?
+    var pendingFile: PendingFile?
+    let fileHome: URL
+    let fileRead: (Object) throws -> Object
+    let fileAttempt: (Route, URL, Int64) throws -> Bool
+    let now: () -> Int64
     private let lookup: (Object) throws -> Route
     private let lookupSMS: (Object) throws -> Route
     private let smsReceipt: (Object) throws -> Object
@@ -67,17 +72,25 @@ final class DraftBook {
         clock: @escaping () -> Int64, lookup: @escaping (Object) throws -> Route,
         lookupSMS: @escaping (Object) throws -> Route = { _ in throw Failure.invalid },
         smsReceipt: @escaping (Object) throws -> Object = { _ in throw Failure.unavailable },
+        fileHome: URL = FileManager.default.homeDirectoryForCurrentUser,
+        fileRead: @escaping (Object) throws -> Object = { _ in throw Failure.unavailable },
+        fileAttempt: @escaping (Route, URL, Int64) throws -> Bool = { _, _, _ in throw Failure.unavailable },
         attempt: @escaping (Route, String, Int64) throws -> Bool
     ) {
         now = clock
         self.lookup = lookup
         self.lookupSMS = lookupSMS
         self.smsReceipt = smsReceipt
+        self.fileHome = fileHome
+        self.fileRead = fileRead
+        self.fileAttempt = fileAttempt
         self.attempt = attempt
     }
     private func fresh() -> String { UUID().uuidString.lowercased() }
     func prune() {
         let t = now()
+        if let upload, upload.expires <= t { self.upload = nil }
+        if let pendingFile, pendingFile.expires <= t { self.pendingFile = nil }
         drafts = drafts.filter { $0.value.expires > t }
     }
 
@@ -162,7 +175,7 @@ final class DraftBook {
         }
     }
 
-    private func verified(_ target: Object, sms: Bool) throws -> Route {
+    func verified(_ target: Object, sms: Bool) throws -> Route {
         if sms {
             let r = try lookupSMS(target)
             guard target.count == 1, let route = r.sms, Self.allowedSMS(route.address),
@@ -191,7 +204,18 @@ final class DraftBook {
         let invalid = ["error": "invalid_arguments"]
         let expired = ["error": "draft_unavailable"]
         guard Enrollment.validInbox(op, args), now() < deadline else { return invalid }
+        if op == "file_draft" {
+            drafts.removeAll()
+            pendingFile = nil
+            return prepareFile(args, deadline: deadline)
+        }
+        if op == "submit_file" {
+            if let id = args["draft_id"] as? String { drafts.removeValue(forKey: id) }
+            return submitFile(args, deadline: deadline)
+        }
         if op == "draft" || op == "sms_draft" {
+            upload = nil
+            pendingFile = nil
             drafts.removeAll()  // A new preparation retires the previous draft, even on failure.
             var target = args
             guard let body = target.removeValue(forKey: "text") as? String else { return invalid }
@@ -213,6 +237,7 @@ final class DraftBook {
         }
         // Consume before revalidation. ChatGPT controls the dialogue. The
         // device can verify exact text and participants, not voice playback.
+        if let pendingFile, args["draft_id"] as? String == pendingFile.id { self.pendingFile = nil }
         guard op == "submit_draft" || op == "submit_sms", let id = args["draft_id"] as? String,
             let d = drafts.removeValue(forKey: id)
         else { return expired }

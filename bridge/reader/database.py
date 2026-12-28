@@ -34,7 +34,7 @@ def _columns(conn, name):
 
 def _event_conditions(cols, *, sms=False):
     conditions = [
-        "m.service COLLATE BINARY = 'SMS'" if sms else "m.service COLLATE BINARY = 'iMessage'",
+        "m.service COLLATE BINARY IN ('SMS','MMS')" if sms else "m.service COLLATE BINARY = 'iMessage'",
         "typeof(m.date) = 'integer' AND m.date > 0",
     ]
     conditions.extend(f"coalesce(m.{key}, 0) = 0" for key in sorted(_ZERO & cols))

@@ -123,6 +123,31 @@ enum MessagesAdapter {
         }
     }
 
+    // A typed file descriptor goes through the same account, service,
+    // participant and expiry checks as a text. No shell or script interpolation.
+    static func submitFile(_ route: DraftBook.Route, file: URL, deadline: Int64) throws -> Bool {
+        guard file.isFileURL, validAccount(route.account),
+            deadline > Int64(Date().timeIntervalSince1970 * 1000) else { return false }
+        let tail = [
+            Descriptor(string: route.account), Descriptor(fileURL: file),
+            Descriptor(boolean: true), Descriptor(date: Date(timeIntervalSince1970: TimeInterval(deadline / 1000))),
+        ]
+        let reply: Descriptor
+        if let sms = route.sms {
+            guard DraftBook.allowedSMS(sms.address), route.participants == [sms.address], route.guid.isEmpty
+            else { return false }
+            reply = try invoke("bridgesms", [Descriptor(string: sms.address)] + tail, from: smsSource)
+        } else {
+            guard validRoute(route.participants, route.guid) else { return false }
+            reply = try invoke("bridgeroute", [strings(route.participants), Descriptor(string: route.guid)] + tail)
+        }
+        switch reply.stringValue {
+        case "blocked": return false
+        case "submitted": return true
+        default: throw Failure.uncertain
+        }
+    }
+
     private static func validAccount(_ id: String) -> Bool {
         (1...254).contains(id.utf8.count) && id.utf8.allSatisfy { (33...126).contains($0) }
     }
@@ -222,6 +247,7 @@ enum MessagesAdapter {
                         if not my samevalue(routeID, activeID) then return "blocked"
                     end tell
                     if not submitNow then return {"ready", activeID}
+                    if (class of outgoingText) is not text then set outgoingText to (outgoingText as alias)
                     if (current date) is greater than or equal to expiresOn then return "blocked"
                 end timeout
             on error
@@ -306,6 +332,7 @@ enum MessagesAdapter {
                     end tell
                     if not my samemembers(observedList, wantedList) then return "blocked"
                     if not submitNow then return {"ready", activeID}
+                    if (class of outgoingText) is not text then set outgoingText to (outgoingText as alias)
                     if (current date) is greater than or equal to expiresOn then return "blocked"
                 end timeout
             on error

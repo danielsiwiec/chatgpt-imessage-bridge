@@ -27,6 +27,7 @@ try {
   }
   await copyFile(join(root, 'worker/index.js'), join(out, 'server/index.js'))
   await copyFile(join(root, 'drizzle/0000_bridge.sql'), join(out, 'drizzle/0000_bridge.sql'))
+  await copyFile(join(root, 'drizzle/0001_watches.sql'), join(out, 'drizzle/0001_watches.sql'))
   await writeFile(join(out, '.openai/hosting.json'), JSON.stringify(config, null, 2) + '\n')
   console.log(check ? 'Relay package verified' : 'Built relay in dist/')
 } finally {

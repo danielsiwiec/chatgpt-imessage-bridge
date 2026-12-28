@@ -10,10 +10,12 @@ import time
 import unicodedata
 
 if __package__:
+    from .attachments import AttachmentIndex
     from .database import _columns, _EMAIL, _event_conditions, _join_table, _read_only, _REQUIRED
     from .display import clean_text, stamp
     from .typed_body import decode_body
 else:
+    from attachments import AttachmentIndex
     from database import _columns, _EMAIL, _event_conditions, _join_table, _read_only, _REQUIRED
     from display import clean_text, stamp
     from typed_body import decode_body
@@ -139,12 +141,20 @@ class _Store:
         self.chat = _columns(conn, "chat")
         self.linked = bool(self.chat) and _join_table(conn, "chat_message_join", {"message_id", "chat_id"})
         self.members = self.handles and _join_table(conn, "chat_handle_join", {"chat_id", "handle_id"})
+        self.files = AttachmentIndex(conn, _join_table)
         self.labels = {}
 
     def conditions(self):
         # Unary + keeps the full-range safety check from forcing a ROWID
         # scan and a temporary sort of every body instead of a date index.
-        return _event_conditions(self.cols, sms=self.sms) + [
+        # A voice clip or an empty body can be a real attachment. Keep
+        # excluding empty events without a verified file link.
+        optional_body = {"is_empty", "is_audio_message"} & self.cols
+        conditions = _event_conditions(self.cols - optional_body, sms=self.sms)
+        if optional_body:
+            empty = " AND ".join(f"coalesce(m.{key},0)=0" for key in sorted(optional_body))
+            conditions.append(f"(({empty}) OR {self.files.exists})")
+        return conditions + [
             f"+m.ROWID BETWEEN 1 AND {_MAX_ID}",
             "m.is_from_me IN (0,1) AND (m.is_from_me = 0 OR m.is_sent = 1)",
         ]
@@ -318,7 +328,22 @@ class _Store:
                           AND typeof(m.is_sent)='integer' AND m.is_sent=1
                      THEN CASE WHEN {delivered} THEN 'delivered' ELSE 'sent' END END"""
 
-    def messages(self, op, args, limit, deadline, names=None):
+    def content_filter(self):
+        """Use the same visible-content predicate for an inbox row and its cursor."""
+        plain = """typeof(m.text)='text' AND length(CAST(m.text AS BLOB)) BETWEEN 1 AND 65536
+                   AND length(trim(m.text, ?))>0"""
+        trim = " \r\n\t\v\f\u00a0\u200b\ufffc"
+        body = "NULL"
+        encoded = "0"
+        if "attributedbody" in self.cols:
+            encoded = """(m.text IS NULL OR m.text='') AND typeof(m.attributedBody)='blob'
+                         AND length(m.attributedBody) BETWEEN 1 AND 65536"""
+            body = f"CASE WHEN {encoded} THEN m.attributedBody END"
+            if "cache_has_attachments" in self.cols:
+                encoded += " AND coalesce(m.cache_has_attachments,0)=0"
+        return f"(({plain}) OR ({encoded}) OR {self.files.exists})", trim, body
+
+    def messages(self, op, args, limit, deadline, names=None, *, after=None):
         conditions = self.conditions()
         params = []
         grouped = op == "inbox_conversations"
@@ -350,10 +375,19 @@ class _Store:
         if chat_id is not None:
             if not self.linked:
                 return _FAILED
-            conditions.append("""m.ROWID IN (
-                SELECT j.message_id FROM main.chat_message_join j
-                JOIN main.chat c ON c.ROWID=j.chat_id WHERE j.chat_id=?
-                AND typeof(j.message_id)='integer' AND typeof(j.chat_id)='integer')""")
+            if after is not None:
+                # Seek only beyond the pinned cursor. Do not rebuild a list
+                # of all historical message IDs on each empty poll.
+                conditions.append("""m.ROWID>? AND m.date>=? AND EXISTS (
+                    SELECT 1 FROM main.chat_message_join j
+                    WHERE j.message_id=m.ROWID AND j.chat_id=?
+                    AND typeof(j.message_id)='integer' AND typeof(j.chat_id)='integer')""")
+                params.extend(after)
+            else:
+                conditions.append("""m.ROWID IN (
+                    SELECT j.message_id FROM main.chat_message_join j
+                    JOIN main.chat c ON c.ROWID=j.chat_id WHERE j.chat_id=?
+                    AND typeof(j.message_id)='integer' AND typeof(j.chat_id)='integer')""")
             params.append(chat_id)
             if op == "inbox_recent":
                 conditions.append("""NOT EXISTS (
@@ -375,30 +409,25 @@ class _Store:
                 return _FAILED
             conditions.append("m.is_from_me=0 AND m.is_read=0")
 
-        plain = """typeof(m.text)='text' AND length(CAST(m.text AS BLOB)) BETWEEN 1 AND 65536
-                   AND length(trim(m.text, ?))>0"""
-        params.append(" \r\n\t\v\f\u00a0\u200b\ufffc")
-        body = "NULL"
-        if "attributedbody" in self.cols:
-            encoded = """(m.text IS NULL OR m.text='') AND typeof(m.attributedBody)='blob'
-                         AND length(m.attributedBody) BETWEEN 1 AND 65536"""
-            if "cache_has_attachments" in self.cols:
-                encoded += " AND coalesce(m.cache_has_attachments,0)=0"
-            conditions.append(f"(({plain}) OR ({encoded}))")
-            body = "CASE WHEN m.text IS NULL OR m.text='' THEN m.attributedBody END"
-        else:
-            conditions.append(plain)
+        visible, trim, body = self.content_filter()
+        conditions.append(visible)
+        params.append(trim)
+        # An attachment can make a row eligible even when its body is invalid.
+        raw = """CASE WHEN typeof(m.text)='text' AND length(CAST(m.text AS BLOB)) BETWEEN 1 AND 65536
+                 THEN m.text END"""
         read = "m.is_read" if "is_read" in self.cols else "NULL"
         source = "CASE WHEN m.is_from_me=0 THEN m.handle_id END" if "handle_id" in self.cols else "NULL"
         query = _fold(args["query"]) if op == "inbox_search" else None
         cap = _EVENT_SCAN if grouped else _SEARCH_SCAN if query else limit
-        fields = f"m.ROWID, m.is_from_me, m.date, m.text, {body}, {read}, {source}, {self.sms_status()}"
+        fields = f"m.ROWID, m.is_from_me, m.date, {raw}, {body}, {read}, {source}, {self.sms_status()}"
         # Check eligibility in SQLite, then fetch a body only for the winning
         # message in each conversation, inside the same read-only transaction.
+        order = "ASC" if after is not None else "DESC"
+        ids_only = grouped or after is not None
         rows = self.conn.execute(f"""
-            SELECT {'m.ROWID' if grouped else fields}
+            SELECT {'m.ROWID' if ids_only else fields}
             FROM main.message m WHERE {' AND '.join(conditions)}
-            ORDER BY m.date DESC, m.ROWID DESC LIMIT ?
+            ORDER BY m.date {order}, m.ROWID {order} LIMIT ?
         """, [*params, cap + 1])
         items = []
         seen = set()
@@ -414,7 +443,7 @@ class _Store:
                 seen.add(cid)
             if len(items) == limit:
                 return items, True
-            if grouped:
+            if ids_only:
                 row = self.conn.execute(
                     f"SELECT {fields} FROM main.message m WHERE m.ROWID=?", row
                 ).fetchone()
@@ -425,6 +454,9 @@ class _Store:
                 continue
             sender = self.sender(handle_id) if not mine else None
             item = {"id": mid, "from_me": bool(mine), "sent_at": stamp(date), "text": text}
+            item.update(self.files.describe(mid))
+            if "attachments" in item and text == "[no displayable text]":
+                item["text"] = "[Attachment]"
             if self.sms:
                 item["service"] = "sms"
                 if mine:

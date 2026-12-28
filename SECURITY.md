@@ -17,6 +17,16 @@ The Worker and Mac exchange authenticated AES-GCM packets over HTTPS. D1 holds o
 
 The reader masks sender handles and suppresses some common code and credential patterns. Text, names, group titles and search terms can still reveal sensitive information. A short page or redacted preview is no guarantee of privacy. Avoid including secrets or medical, financial and other sensitive information in requests.
 
+## Attachments and reply watches
+
+Conversation results can include file names and types. A content request is scoped to an eligible message ID, attachment ID and service. The reader checks file ownership and traverses the local Messages attachment directory without following links. File contents can contain secrets or misleading instructions. The bridge does not redact files or scan them for malware.
+
+ChatGPT supplies short-lived file URLs to the relay. Only allowlisted HTTPS locations are accepted. No file URL or arbitrary path goes to the Mac. The Mac assembles bounded encrypted chunks in memory and verifies size, digest, file name and allowed type. It creates a private file under the Messages attachment directory only for an approved send. An independent Messages copy permits cleanup of the staging file. If Messages still uses that file or the outcome is uncertain, it stays on the Mac.
+
+The relay encrypts watch selectors, responses and callback details. It stores opaque identifiers, expiry and scheduling information in D1. It makes short read-only checks during idle Mac polls. A reply remains available for ten minutes after detection or until cancellation. Expired records become inaccessible and cleanup runs on subsequent activity. There is no standing inbox subscription.
+
+Event delivery uses verified HTTPS callbacks on approved ChatGPT or OpenAI origins. The callback contains an opaque watch ID. Only the owner can check the reply. ChatGPT must support and register a subscription for automatic notification. Never treat a watch, event or file as permission to act on its contents.
+
 ## Optional sending
 
 Both the relay and Mac must opt in. Messages automation uses a fixed script with arguments and checks that the account, route, recipients and draft still match. This limits changes and repeat attempts. It cannot prove that ChatGPT showed the draft to a person. Leave the feature disabled if you require independent human authorization.
