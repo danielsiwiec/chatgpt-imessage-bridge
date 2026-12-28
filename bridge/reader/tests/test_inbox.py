@@ -60,6 +60,127 @@ class InboxTests(unittest.TestCase):
     def read(self, op, **args):
         return inbox(self.db, "inbox_" + op, args, self.resources)
 
+    def test_sms_short_code_exact_direct_thread_and_outgoing_evidence(self):
+        self.conn.executescript("""
+            ALTER TABLE message ADD COLUMN is_delivered INTEGER DEFAULT 0;
+            INSERT INTO handle VALUES (4,'005551','omit'), (5,'105551','omit');
+            INSERT INTO chat VALUES
+                (4,'SMS;-;005551',45,'005551',NULL),
+                (5,'any;-;105551',45,'105551',NULL);
+            INSERT INTO chat_handle_join VALUES (4,4),(5,5),(2,4);
+        """)
+        target = {"service": "sms", "sms_address": "005551"}
+        for i in range(1, 7):
+            self.add(i, chat=4, handle_id=4, service="SMS", text="reply")
+        self.add(7, chat=4, handle_id=0, service="SMS", is_from_me=1, is_sent=1)
+        self.add(8, chat=4, handle_id=4, service="SMS", is_from_me=1, is_sent=1, is_delivered=1)
+        # A valid thread alone does not establish that an attempt was sent.
+        for i, fields in enumerate([{"error": 1}, {"is_sent": 0}, {"is_finished": 0},
+                                    {"is_draft": 1}, {"is_deleted": 1}], 9):
+            self.add(i, chat=4, handle_id=4, service="SMS", is_from_me=1,
+                     **{"is_sent": 1, **fields})
+        self.add(14, chat=2, handle_id=4, service="SMS")
+        self.add(15, chat=5, handle_id=5, service="SMS")
+        self.add(16, chat=4, handle_id=5, service="SMS")
+        self.add(17, chat=4, handle_id=5, service="SMS", is_from_me=1, is_sent=1)
+        self.add(18, chat=4, handle_id=4, service="SMS")
+        self.conn.execute("INSERT INTO chat_message_join VALUES (2,18)")
+        self.add(19, chat=4, handle_id=4, service="RCS")
+        self.add(20, chat=4, handle_id=4)
+        before = self.db.read_bytes()
+        result = self.read("recent", **target)
+        self.assertEqual([m["id"] for m in result["messages"]], [8, 7, 6, 5, 4])
+        self.assertTrue(result["truncated"])
+        for m in result["messages"]:
+            self.assertEqual((m["chat_id"], m["service"], m["peer"]), (4, "sms", "…5551"))
+        self.assertNotIn("005551", str(result))
+        received = self.read("recent", **target, direction="received", limit=1)["messages"]
+        self.assertEqual([m["id"] for m in received], [6])
+        self.assertNotIn("send_status", received[0])
+        self.assertEqual(received[0]["sender"], "…5551")
+        outgoing = self.read("recent", **target, direction="sent")["messages"]
+        self.assertEqual([(m["id"], m["send_status"]) for m in outgoing],
+                         [(8, "delivered"), (7, "sent")])
+        self.assertEqual(self.read("list", service="sms", match="005551")["chats"][0]["id"], 4)
+        self.assertEqual(self.read("recent", service="sms", sms_address="5551")["resolution"], "not_found")
+        self.contacts.assert_not_called()
+        self.resolve.assert_not_called()
+        self.assertEqual(before, self.db.read_bytes())
+
+    def test_sms_contact_history_search_unread_and_preview_service_isolation(self):
+        self.add(1, service="SMS", text="verification code 123456")
+        self.add(2, service="SMS", text=None, attributedBody=_archive("Incoming status"))
+        self.add(3, service="SMS", text="Status requested", is_sent=1, is_from_me=1)
+        self.add(4, text="Another status")
+        for i, service in enumerate(("RCS", "sms", "SMS ", None), 5):
+            self.add(i, service=service, text="status")
+        self.contacts.return_value["user@example.invalid"] = "Example Person"
+        self.add(10, chat=3, handle_id=2, text="Email only")
+        self.assertEqual(self.read("recent"), self.read("recent", service="imessage"))
+        named = self.read("recent", service="sms", contact="Example")["messages"]
+        self.assertEqual([m["id"] for m in named], [3, 2, 1])
+        self.assertEqual(named[1]["sender_name"], "Example Person")
+        self.assertEqual(named[2]["text"], "[sensitive message hidden]")
+        self.assertEqual(self.read("recent", service="sms")["messages"][0]["id"], 2)
+        for op, kwargs, ids in [
+            ("recent", {"sms_address": "+12025550123"}, [3, 2, 1]),
+            ("search", {"query": "status"}, [3, 2]),
+            ("history", {"chat_id": 1, "before_id": 3}, [2, 1]),
+            ("unread", {}, [2, 1]),
+        ]:
+            rows = self.read(op, service="sms", **kwargs)["messages"]
+            self.assertEqual([m["id"] for m in rows], ids)
+            self.assertTrue(all(m["service"] == "sms" for m in rows))
+        self.assertEqual(self.read("history", service="sms", chat_id=1, before_id=4),
+                         {"error": "invalid_arguments"})
+        self.assertEqual([c["id"] for c in self.read("list", service="sms")["chats"]], [1])
+        preview = self.read("conversations", service="sms")["chats"][0]["preview"]
+        self.assertEqual((preview["id"], preview["service"], preview["send_status"]), (3, "sms", "sent"))
+        self.assertEqual(self.read("search", service="sms", query="123456")["messages"], [])
+        default = self.read("recent", chat_id=1)["messages"]
+        self.assertEqual([m["id"] for m in default], [4])
+        self.assertFalse({"service", "send_status"} & default[0].keys())
+
+    def test_sms_ambiguous_or_inconsistent_address_never_falls_back(self):
+        self.add(1, service="SMS")
+        self.conn.execute("INSERT INTO chat VALUES (4,'SMS;-;+12025550123',45,'+12025550123',NULL)")
+        self.add(2, chat=4, service="SMS")
+        args = {"service": "sms", "sms_address": "+12025550123"}
+        result = self.read("recent", **args)
+        self.assertEqual(result["resolution"], "ambiguous")
+        self.assertEqual([c["id"] for c in result["candidates"]], [1, 4])
+        self.assertEqual(result["messages"], [])
+        self.assertNotIn("+12025550123", str(result))
+        self.conn.execute("INSERT INTO handle VALUES (4,'+12025550124','omit')")
+        self.conn.execute("INSERT INTO chat_handle_join VALUES (4,4)")
+        self.assertEqual(self.read("recent", **args)["resolution"], "incomplete")
+
+    def test_sms_status_never_infers_delivery_from_is_sent(self):
+        self.conn.execute("ALTER TABLE message ADD COLUMN date_delivered INTEGER")
+        self.add(1, service="SMS", is_from_me=1, is_sent=1, date_delivered=2)
+        self.add(2, service="SMS", is_from_me=1, is_sent=1)
+        self.add(3, service="SMS", is_from_me=1, is_sent=1, error=None)
+        def statuses():
+            return [m["send_status"] for m in self.read("recent", service="sms", chat_id=1)["messages"]]
+        self.assertEqual(statuses(), ["unknown", "sent", "delivered"])
+        self.conn.execute("ALTER TABLE message DROP COLUMN error")
+        self.assertEqual(statuses(), ["unknown", "unknown", "unknown"])
+
+    def test_sms_invalid_routing_never_opens_database(self):
+        with patch("sqlite3.connect") as connect:
+            for service in ["SMS", "any", "rcs", True, None, [], 1]:
+                self.assertEqual(self.read("recent", service=service), {"error": "invalid_arguments"})
+            for address in ["123", "1234567", "1234\n", "１２３４", "+123456", "foo@example.invalid",
+                            "+01234567", "+1234567890123456", "…5551", 12345, None, []]:
+                self.assertEqual(self.read("recent", service="sms", sms_address=address),
+                                 {"error": "invalid_arguments"})
+            for op, kwargs in [("recent", {}), ("recent", {"service": "imessage"}),
+                               ("recent", {"service": "sms", "contact": "Alex"}),
+                               ("recent", {"service": "sms", "chat_id": 1}),
+                               ("conversations", {"service": "sms"}), ("list", {"service": "sms"})]:
+                self.assertEqual(self.read(op, sms_address="0123", **kwargs), {"error": "invalid_arguments"})
+            connect.assert_not_called()
+
     def test_sender_peer_group_direction_and_masks(self):
         self.add(1)
         self.add(2, chat=2, handle_id=2)

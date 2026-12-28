@@ -34,12 +34,24 @@ import Foundation
                 if op == "inbox_recent" {
                     let limit = args["limit"] as? Int
                     let direction = args["direction"] as? String
-                    let row: Object = [
+                    var row: Object = [
                         "id": 13, "chat_id": 5, "sent_at": "2026-01-10T02:03:04-08:00", "text": "Fixture only",
                         "from_me": false, "unread": true, "sender": "…1234", "sender_name": "Zoë Kim",
                     ]
+                    if args["service"] as? String == "sms" {
+                        row["service"] = "sms"
+                        if let address = args["sms_address"] as? String {
+                            precondition(args.count == 4 && address == "01234" && direction == "both" && limit == 5)
+                            let sent: Object = [
+                                "id": 14, "chat_id": 5, "sent_at": "2026-01-10T02:04:05-08:00",
+                                "text": "Reply only", "from_me": true, "service": "sms", "send_status": "sent",
+                            ]
+                            return ["messages": [sent, row], "truncated": false]
+                        }
+                    }
+                    let fields = args.count - (args["service"] == nil ? 0 : 1)
                     if let contact = args["contact"] as? String {
-                        precondition(args.count == 3 && direction == "both" && limit == 5)
+                        precondition(fields == 3 && direction == "both" && limit == 5)
                         if contact == "Zoë" {
                             let candidates: [Object] = [
                                 ["id": 5, "name": "Zoë Kim", "peer": "…1234"],
@@ -59,9 +71,9 @@ import Foundation
                     }
                     precondition(direction == "received" && limit == 1)
                     if let chat = args["chat_id"] as? Int {
-                        precondition(args.count == 3 && chat == 5)
+                        precondition(fields == 3 && chat == 5)
                     } else {
-                        precondition(args.count == 2)
+                        precondition(fields == 2)
                     }
                     return ["messages": [row], "truncated": true]
                 }

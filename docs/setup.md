@@ -12,7 +12,7 @@ Run `./scripts/test.sh` from the repository root. On macOS this includes Swift i
 
 ## 2. Create the private Site
 
-Use the Sites publishing workflow with a new **owner-only** project. Choose **iMessage** as the plugin name. A suggested description is “Sync iMessage conversations with ChatGPT on demand. Check recent messages, search threads and review outgoing iMessages or SMS when enabled.”
+Use the Sites publishing workflow with a new **owner-only** project. Choose **iMessage** as the plugin name. A suggested description is “Sync iMessage and SMS conversations with ChatGPT on demand. Check recent messages, search threads and review outgoing iMessages or SMS when enabled.”
 
 1. Use the contents of [relay/](../relay) as the Site source root. Copy the hidden `.openai` directory too. Preserve the project ID assigned by Sites.
 2. In the private project, use `.openai/hosting.example.json` as a guide for `.openai/hosting.json`. Set `project_id` to the assigned value, `capabilities` to `["mcp"]`, `d1` to `"DB"` and `r2` to `null`. Omit `static`. Keep the actual manifest in the private Site source only. If copying ignore rules, check that Sites can track this manifest.
@@ -94,7 +94,7 @@ For a safe check, ask ChatGPT to prepare a draft for a known contact and **leave
 
 ## Optional SMS
 
-SMS stays off when you enable iMessage replies. To add it, use an active paired iPhone with Text Message Forwarding enabled for this Mac. Messages must have one connected SMS account that the bridge can verify.
+The read tools support SMS synced to Messages even when sending is off. Ask for SMS explicitly. To send SMS, use an active paired iPhone with Text Message Forwarding enabled for this Mac. Messages must have one connected SMS account that the bridge can verify.
 
 Choose one mode. Follow the reply installation steps above, using the flags below. Keep `BRIDGE_ALLOW_SEND` set to the string `1` and set only the corresponding SMS setting on the private Site. Republish after making changes.
 
@@ -102,7 +102,7 @@ Choose one mode. Follow the reply installation steps above, using the flags belo
 | --- | --- | --- |
 | Saved contact, full international number or four- to six-digit short code | `--allow-send --allow-sms` | `BRIDGE_ALLOW_SMS` set to `1` |
 | One five-digit short code only | `--allow-send --sms-short-code CODE` | `BRIDGE_SMS_SHORT_CODE` set to the same five ASCII digits as a string, including any leading zeros |
-| iMessage only | `--allow-send` | Both SMS settings unset |
+| Send iMessages only | `--allow-send` | Both SMS settings unset |
 
 To upgrade from one code to general SMS, update both the app and relay source, reinstall with `--allow-send --allow-sms` and replace `BRIDGE_SMS_SHORT_CODE` with `BRIDGE_ALLOW_SMS=1`. Combining modes disables SMS. Each side checks the destination independently. Never edit the signed bundle in place.
 

@@ -171,19 +171,27 @@ struct Enrollment {
             return true
         }
         let allowed: [String: Set<String>] = [
-            "status": [], "recent": ["limit", "direction", "contact", "chat_id"],
-            "conversations": ["limit", "direction"],
-            "unread": ["limit", "chat_id"],
-            "history": ["chat_id", "before_id", "limit"], "list": ["match", "limit"],
-            "search": ["query", "limit", "chat_id"],
+            "status": [], "recent": ["limit", "direction", "contact", "chat_id", "service", "sms_address"],
+            "conversations": ["limit", "direction", "service"],
+            "unread": ["limit", "chat_id", "service"],
+            "history": ["chat_id", "before_id", "limit", "service"], "list": ["match", "limit", "service"],
+            "search": ["query", "limit", "chat_id", "service"],
         ]
         guard let fields = allowed[op], Set(args.keys).isSubset(of: fields),
-            args["contact"] == nil || args["chat_id"] == nil,
+            ["contact", "chat_id", "sms_address"].filter({ args[$0] != nil }).count <= 1,
             op != "history" || args["chat_id"] != nil,
             op != "search" || args["query"] != nil
         else { return false }
         for (k, v) in args {
-            if k == "direction" {
+            if k == "service" {
+                guard let service = v as? String, ["imessage", "sms"].contains(service) else { return false }
+            } else if k == "sms_address" {
+                // Inbox access is independent of the installation's outbound SMS policy.
+                guard args["service"] as? String == "sms", let address = v as? String,
+                    address.range(of: #"\A(?:[0-9]{4,6}|\+[1-9][0-9]{6,14})\z"#,
+                                  options: .regularExpression) != nil
+                else { return false }
+            } else if k == "direction" {
                 guard let direction = v as? String, ["received", "sent", "both"].contains(direction)
                 else { return false }
             } else if k == "contact" {
@@ -229,7 +237,8 @@ struct Enrollment {
     }
 
     private static func validateInboxPage(_ op: String, _ args: Object, _ reply: Object) throws {
-        if op == "recent" && args["contact"] != nil && reply["resolution"] != nil {
+        let byNameOrAddress = args["contact"] != nil || args["sms_address"] != nil
+        if op == "recent" && byNameOrAddress && reply["resolution"] != nil {
             try validateResolution(reply)
             return
         }
@@ -239,13 +248,30 @@ struct Enrollment {
         guard Set(reply.keys).isSubset(of: [field, "truncated"]),
             let rows = reply[field] as? [Object], rows.count <= limit
         else { throw BridgeError.invalid }
-        guard grouped || op == "recent" else { return }
+        if op == "list" {
+            // Conversation metadata has no message-level service or send status.
+            for row in rows {
+                guard Set(row.keys).isSubset(of: ["id", "last_message_at", "name", "peer", "is_group", "unread"])
+                else { throw BridgeError.invalid }
+            }
+            return
+        }
 
         // Reject a whole page on mismatch. Filtering after LIMIT could falsely
         // report no messages when newer outgoing texts filled the page.
-        guard let direction = args["direction"] as? String,
-            let truncated = reply["truncated"] as? NSNumber, CFGetTypeID(truncated) == CFBooleanGetTypeID()
-        else { throw BridgeError.invalid }
+        let direction: String
+        if grouped || op == "recent" {
+            guard let requested = args["direction"] as? String,
+                let truncated = reply["truncated"] as? NSNumber, CFGetTypeID(truncated) == CFBooleanGetTypeID()
+            else { throw BridgeError.invalid }
+            direction = requested
+        } else {
+            direction = op == "unread" ? "received" : "both"
+        }
+        let sms = args["service"] as? String == "sms"
+        var messageFields: Set<String> = ["id", "from_me", "text", "sent_at", "unread", "sender", "sender_name"]
+        if sms { messageFields.formUnion(["service", "send_status"]) }
+        if !grouped { messageFields.formUnion(["chat_id", "chat_name", "peer"]) }
         var chats = Set<Int64>()
         var messages = Set<Int64>()
         var scopedID = positiveID(args["chat_id"])
@@ -258,30 +284,24 @@ struct Enrollment {
                     ]),
                     let id = positiveID(row["id"]), chats.insert(id).inserted,
                     let preview = row["preview"] as? Object,
-                    Set(preview.keys).isSubset(of: [
-                        "id", "from_me", "text", "sent_at", "unread", "sender", "sender_name",
-                    ]),
                     let date = row["last_message_at"] as? String, date == preview["sent_at"] as? String,
                     row["unread"] == nil || (row["unread"] as? Bool == true && preview["unread"] as? Bool == true),
                     row["is_group"] as? Bool != true || row["peer"] == nil
                 else { throw BridgeError.invalid }
                 message = preview
             } else {
-                guard
-                    Set(row.keys).isSubset(of: [
-                        "id", "chat_id", "from_me", "text", "sent_at", "unread", "sender", "sender_name",
-                        "chat_name", "peer",
-                    ]),
-                    row["chat_id"] == nil || positiveID(row["chat_id"]) != nil
+                guard row["chat_id"] == nil || positiveID(row["chat_id"]) != nil
                 else { throw BridgeError.invalid }
-                if args["contact"] != nil || scopedID != nil {
+                if byNameOrAddress || scopedID != nil {
                     guard let id = positiveID(row["chat_id"]), scopedID == nil || scopedID == id
                     else { throw BridgeError.invalid }
                     scopedID = id
                 }
                 message = row
             }
-            guard let id = positiveID(message["id"]), messages.insert(id).inserted,
+            guard Set(message.keys).isSubset(of: messageFields),
+                !sms || message["service"] as? String == "sms",
+                let id = positiveID(message["id"]), messages.insert(id).inserted,
                 let mine = message["from_me"] as? NSNumber, CFGetTypeID(mine) == CFBooleanGetTypeID(),
                 direction == "both" || mine.boolValue == (direction == "sent"),
                 !mine.boolValue
@@ -290,6 +310,11 @@ struct Enrollment {
                 let text = message["text"] as? String,
                 (1...(grouped ? 240 : 1501)).contains(text.unicodeScalars.count)
             else { throw BridgeError.invalid }
+            if let status = message["send_status"] {
+                guard sms, mine.boolValue, let value = status as? String,
+                    ["sent", "delivered", "unknown"].contains(value)
+                else { throw BridgeError.invalid }
+            }
             for case let flag? in [row["is_group"], row["unread"], message["unread"]] {
                 guard let number = flag as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID()
                 else { throw BridgeError.invalid }
@@ -329,7 +354,8 @@ struct Enrollment {
             } else {
                 var query = args
                 if op == "recent" || op == "conversations" {
-                    let latestOnly = op == "recent" && args["contact"] == nil && args["chat_id"] == nil
+                    let latestOnly = op == "recent" && args["contact"] == nil
+                        && args["chat_id"] == nil && args["sms_address"] == nil
                     query["direction"] = args["direction"] ?? (latestOnly ? "received" : "both")
                     query["limit"] = args["limit"] ?? (latestOnly ? 1 : 5)
                 }

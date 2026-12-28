@@ -1,4 +1,4 @@
-"""Bounded, read-only iMessage queries on the enrolled Mac.
+"""Bounded, read-only iMessage and SMS queries on the enrolled Mac.
 
 Only a message's own service establishes eligibility, including in unified
 threads. Raw handles live solely in the local query and Contacts pipeline.
@@ -20,7 +20,7 @@ else:
 
 
 _FIELDS = {
-    "inbox_recent": {"limit", "direction", "contact", "chat_id"},
+    "inbox_recent": {"limit", "direction", "contact", "chat_id", "sms_address"},
     "inbox_conversations": {"limit", "direction"},
     "inbox_unread": {"chat_id", "limit"},
     "inbox_search": {"chat_id", "query", "limit"},
@@ -35,6 +35,7 @@ _PREVIEW_LENGTH = 240
 _MAX_ID = 2**53 - 1
 _BAD_CATEGORIES = {"Cc", "Cf", "Cs", "Zl", "Zp"}
 _FAILED = {"error": "read_failed"}
+_SMS_ADDRESS = re.compile(r"[0-9]{4,6}|\+[1-9][0-9]{6,14}")
 
 
 def _string(s, *, allow_joiner=False):
@@ -60,12 +61,18 @@ def _contact_query(value):
 
 def _valid(op, args):
     if (type(op) is not str or op not in _FIELDS or type(args) is not dict
-            or args.keys() - _FIELDS[op] or (op == "inbox_history" and "chat_id" not in args)
-            or ("contact" in args and "chat_id" in args)
+            or args.keys() - _FIELDS[op] - {"service"} or (op == "inbox_history" and "chat_id" not in args)
+            or len(args.keys() & {"contact", "chat_id", "sms_address"}) > 1
             or (op == "inbox_search" and "query" not in args)):
         return False
     for key, value in args.items():
-        if key == "direction":
+        if key == "service":
+            if type(value) is not str or value not in ("imessage", "sms"):
+                return False
+        elif key == "sms_address":
+            if args.get("service") != "sms" or type(value) is not str or not _SMS_ADDRESS.fullmatch(value):
+                return False
+        elif key == "direction":
             if type(value) is not str or value not in ("received", "sent", "both"):
                 return False
         elif key == "contact":
@@ -89,9 +96,10 @@ def _name(value):
         return value.strip()
 
 
-def _handle(raw):
+def _handle(raw, *, sms=False):
     if type(raw) is str and len(raw) <= 254 and (
-            re.fullmatch(r"\+?[0-9]{7,15}", raw) or _EMAIL.fullmatch(raw)):
+            re.fullmatch(r"\+?[0-9]{7,15}", raw) or (sms and _SMS_ADDRESS.fullmatch(raw))
+            or (not sms and _EMAIL.fullmatch(raw))):
         return raw
 
 
@@ -123,8 +131,9 @@ def _contact_names(query, resources):
 
 
 class _Store:
-    def __init__(self, conn):
+    def __init__(self, conn, *, sms=False):
         self.conn = conn
+        self.sms = sms
         self.cols = _columns(conn, "message")
         self.handles = "id" in _columns(conn, "handle")
         self.chat = _columns(conn, "chat")
@@ -135,7 +144,7 @@ class _Store:
     def conditions(self):
         # Unary + keeps the full-range safety check from forcing a ROWID
         # scan and a temporary sort of every body instead of a date index.
-        return _event_conditions(self.cols) + [
+        return _event_conditions(self.cols, sms=self.sms) + [
             f"+m.ROWID BETWEEN 1 AND {_MAX_ID}",
             "m.is_from_me IN (0,1) AND (m.is_from_me = 0 OR m.is_sent = 1)",
         ]
@@ -147,7 +156,7 @@ class _Store:
                 AND length(CAST(id AS BLOB)) BETWEEN 1 AND 254
             """, (handle_id,)).fetchone()
             if row:
-                return _handle(row[0])
+                return _handle(row[0], sms=self.sms)
 
     def chat_for(self, message_id):
         if not self.linked:
@@ -236,7 +245,7 @@ class _Store:
         if not row:
             return None, None, None
         display, identifier, marker, style = row
-        name, peer = _name(display), _handle(identifier)
+        name, peer = _name(display), _handle(identifier, sms=self.sms)
         if marker == 1 or style == 43:
             return name, True, None
         direct = marker == 0 or style == 45
@@ -295,6 +304,20 @@ class _Store:
                 item.setdefault("unread", False)
         return list(found.values()), truncated
 
+    def sms_status(self):
+        # Report only what the synchronized Messages record establishes.
+        # A successful send alone cannot establish carrier delivery.
+        if not self.sms or "error" not in self.cols:
+            return "NULL"
+        delivered = "0"
+        if "is_delivered" in self.cols:
+            delivered = "typeof(m.is_delivered)='integer' AND m.is_delivered=1"
+        elif "date_delivered" in self.cols:
+            delivered = "typeof(m.date_delivered)='integer' AND m.date_delivered>0"
+        return f"""CASE WHEN typeof(m.error)='integer' AND m.error=0
+                          AND typeof(m.is_sent)='integer' AND m.is_sent=1
+                     THEN CASE WHEN {delivered} THEN 'delivered' ELSE 'sent' END END"""
+
     def messages(self, op, args, limit, deadline, names=None):
         conditions = self.conditions()
         params = []
@@ -303,20 +326,23 @@ class _Store:
             return _FAILED
         # Direction is independent of read state. Apply it before ordering and
         # limiting so any number of newer replies can precede the last receipt.
-        unscoped_recent = op == "inbox_recent" and names is None and "chat_id" not in args
+        unscoped_recent = op == "inbox_recent" and not args.keys() & {"contact", "chat_id", "sms_address"}
         direction = args.get("direction", "received" if unscoped_recent else "both")
         if direction != "both":
             conditions.append("m.is_from_me=?")
             params.append(0 if direction == "received" else 1)
         chat_id = args.get("chat_id")
-        if names is not None:
-            chat_id = self.contact_chat(names)
+        if names is not None or "sms_address" in args:
+            chat_id = self.contact_chat(names if names is not None else {args["sms_address"]: "SMS"})
             if isinstance(chat_id, dict):
                 return chat_id
             _, _, address = self.label(chat_id)
             # A thread link alone cannot establish the incoming sender.
             # Check the exact selected peer before applying the requested limit.
-            conditions.append("""(m.is_from_me=1 OR (
+            # Messages may omit the outgoing handle. If it records a peer on
+            # an SMS, it must agree with the direct thread used for the lookup.
+            mine = "m.is_from_me=1 AND coalesce(m.handle_id,0)=0" if self.sms else "m.is_from_me=1"
+            conditions.append(f"""(({mine}) OR (
                 typeof(m.handle_id)='integer' AND m.handle_id>0 AND m.handle_id IN (
                     SELECT h.ROWID FROM main.handle h
                     WHERE typeof(h.id)='text' AND h.id COLLATE NOCASE=?)))""")
@@ -366,7 +392,7 @@ class _Store:
         source = "CASE WHEN m.is_from_me=0 THEN m.handle_id END" if "handle_id" in self.cols else "NULL"
         query = _fold(args["query"]) if op == "inbox_search" else None
         cap = _EVENT_SCAN if grouped else _SEARCH_SCAN if query else limit
-        fields = f"m.ROWID, m.is_from_me, m.date, m.text, {body}, {read}, {source}"
+        fields = f"m.ROWID, m.is_from_me, m.date, m.text, {body}, {read}, {source}, {self.sms_status()}"
         # Check eligibility in SQLite, then fetch a body only for the winning
         # message in each conversation, inside the same read-only transaction.
         rows = self.conn.execute(f"""
@@ -392,13 +418,17 @@ class _Store:
                 row = self.conn.execute(
                     f"SELECT {fields} FROM main.message m WHERE m.ROWID=?", row
                 ).fetchone()
-            mid, mine, date, raw, encoded, read_flag, handle_id = row
+            mid, mine, date, raw, encoded, read_flag, handle_id, send_status = row
             text = clean_text(raw or decode_body(encoded) or "")
             if query and (text in ("[sensitive message hidden]", "[no displayable text]")
                           or query not in _fold(text)):
                 continue
             sender = self.sender(handle_id) if not mine else None
             item = {"id": mid, "from_me": bool(mine), "sent_at": stamp(date), "text": text}
+            if self.sms:
+                item["service"] = "sms"
+                if mine:
+                    item["send_status"] = send_status or "unknown"
             if not mine and read_flag in (0, 1):
                 item["unread"] = read_flag == 0
             if not grouped:
@@ -440,12 +470,12 @@ def _render(rows, truncated, listing, limit, match, resources, known_names=None)
     unique = {}
     for _, sender, peer in rows:
         for address in (sender, peer):
-            if address and len(unique) < 20:
+            if address and _handle(address) and len(unique) < 20:
                 unique.setdefault(address.lower(), address)
-    if match and _handle(match):
+    if match and (_handle(match) or _SMS_ADDRESS.fullmatch(match)):
         # Exact handle filters need no name search, including when the
         # requested thread falls outside the first twenty distinct chats.
-        unique = {peer.lower():peer for _, _, peer in rows if peer and peer.lower() == match.lower()}
+        unique = {peer.lower():peer for _, _, peer in rows if _handle(peer) and peer.lower() == match.lower()}
         name_query = None
     else:
         name_query = match
@@ -488,7 +518,7 @@ def inbox(db: Path, op: str, args: dict, resources: Path) -> dict:
     if not _valid(op, args):
         return {"error": "invalid_arguments"}
     listing = op in ("inbox_list", "inbox_conversations")
-    recent_default = 5 if "contact" in args or "chat_id" in args else 1
+    recent_default = 5 if args.keys() & {"contact", "chat_id", "sms_address"} else 1
     limit = args.get("limit", {"inbox_recent": recent_default, "inbox_conversations": 5}.get(op, 10))
     names = None
     if "contact" in args:
@@ -496,6 +526,8 @@ def inbox(db: Path, op: str, args: dict, resources: Path) -> dict:
         # lookup failure, unavailable Contacts or an incomplete address set.
         try:
             names = _contact_names(args["contact"], resources)
+            if args.get("service") == "sms":
+                names = {addr: name for addr, name in names.items() if _SMS_ADDRESS.fullmatch(addr)}
         except Exception:
             return _unresolved("incomplete")
         if not names:
@@ -504,7 +536,7 @@ def inbox(db: Path, op: str, args: dict, resources: Path) -> dict:
 
     def run(conn):
         conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
-        store = _Store(conn)
+        store = _Store(conn, sms=args.get("service") == "sms")
         if not _REQUIRED <= store.cols:
             return _FAILED
         if op == "inbox_list":
@@ -514,7 +546,7 @@ def inbox(db: Path, op: str, args: dict, resources: Path) -> dict:
     try:
         data = _read_only(db, run)
         if isinstance(data, dict):
-            if names is not None and "resolution" in data:
+            if (names is not None or "sms_address" in args) and "resolution" in data:
                 return data
             return data if data.get("error") == "invalid_arguments" else _FAILED
         # SQLite is closed before any additional Contacts lookup.

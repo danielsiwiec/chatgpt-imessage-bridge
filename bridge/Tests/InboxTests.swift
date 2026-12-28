@@ -12,15 +12,16 @@ import Foundation
             var calls = 0
             func read(_ local: String, _ query: Object) throws -> Object {
                 calls += 1
-                let scoped = args["contact"] != nil || args["chat_id"] != nil
-                precondition(local == "inbox_" + op && query.count == (scoped ? 3 : 2))
-                precondition(query["contact"] as? String == args["contact"] as? String)
-                precondition(query["chat_id"] as? Int == args["chat_id"] as? Int)
-                let latest = op == "recent" && !scoped
-                let direction = args["direction"] as? String ?? (latest ? "received" : "both")
-                let limit = args["limit"] as? Int ?? (latest ? 1 : 5)
-                precondition(query["direction"] as? String == direction && query["limit"] as? Int == limit)
-                let field = op == "recent" ? "messages" : "chats"
+                precondition(local == "inbox_" + op)
+                var expected = args
+                if op == "recent" || op == "conversations" {
+                    let scoped = args["contact"] != nil || args["chat_id"] != nil || args["sms_address"] != nil
+                    let latest = op == "recent" && !scoped
+                    expected["direction"] = args["direction"] ?? (latest ? "received" : "both")
+                    expected["limit"] = args["limit"] ?? (latest ? 1 : 5)
+                }
+                precondition(NSDictionary(dictionary: expected).isEqual(to: query))
+                let field = op == "conversations" || op == "list" ? "chats" : "messages"
                 let reply: Object = [field: rows, "truncated": false]
                 return try object(JSONSerialization.data(withJSONObject: reply.merging(metadata) { _, new in new }))
             }
@@ -156,6 +157,79 @@ import Foundation
         let many = (1...11).map { i in options[0].merging(["id": i]) { _, new in new } }
         try check("recent", named, [], ["resolution": "ambiguous", "candidates": many], accepted: false)
         print("PASS one contact or chat ID, mixed default, thread isolation and ambiguity without content")
+
+        // No DraftBook or outbound entitlement is provided for these reads.
+        let sms: Object = ["service": "sms"]
+        let address: Object = ["service": "sms", "sms_address": "01234"]
+        let receivedSMS = first.merging(sms) { _, value in value }
+        let sentSMS = second.merging(sms) { _, value in value }
+        let sentStatus = sentSMS.merging(["send_status": "sent"]) { _, value in value }
+        let smsPreview = sent.merging(["service": "sms", "send_status": "delivered"]) { _, value in value }
+        for valid in ["0000", "00001", "555555", "+1234567", "+123456789012345"] {
+            precondition(Enrollment.validInbox("recent", ["service": "sms", "sms_address": valid]))
+        }
+        for bad: Any in [1234, NSNull(), "123", "1234567", "1234\n", "１２３４", "+01234567", "+123456",
+                         "+1234567890123456", "+1 202 555 0100", "jo@example.test", "…1234"] {
+            precondition(!Enrollment.validInbox("recent", ["service": "sms", "sms_address": bad]))
+        }
+        for bad: Object in [
+            ["sms_address": "01234"], ["sms_address": "01234", "service": "imessage"],
+            ["sms_address": "01234", "service": "sms", "contact": "Zoë"],
+            ["sms_address": "01234", "service": "sms", "chat_id": 5],
+        ] {
+            precondition(!Enrollment.validInbox("recent", bad))
+        }
+        precondition(!Enrollment.validInbox("status", sms))
+        for op in ["recent", "history", "search", "unread", "conversations", "list"] {
+            var fields: Object = [:]
+            if op == "history" { fields["chat_id"] = 5 }
+            if op == "search" { fields["query"] = "Fixture" }
+            for bad: Any in [true, 1, NSNull(), "", "SMS", "sms ", "rcs", "both"] {
+                fields["service"] = bad
+                precondition(!Enrollment.validInbox(op, fields))
+            }
+            fields["service"] = "sms"
+            if op != "recent" {
+                var unsupported = fields
+                unsupported["sms_address"] = "01234"
+                precondition(!Enrollment.validInbox(op, unsupported))
+            }
+            let chat: Object = ["id": 5, "last_message_at": stamp, "unread": true]
+            let smsRow = op == "list" ? chat : op == "conversations" ? thread(5, smsPreview) : receivedSMS
+            let ordinary = op == "list" ? chat : op == "conversations" ? a : first
+            try check(op, fields, [smsRow], accepted: true)
+            if op != "list" {
+                try check(op, fields, [ordinary], accepted: false)
+            } else {
+                try check(op, fields, [chat.merging(sms) { _, v in v }], accepted: false)
+            }
+            if op == "history" || op == "search" {
+                try check(op, fields, [sentStatus], accepted: true)
+            }
+            fields["service"] = "imessage"
+            try check(op, fields, [ordinary], accepted: true)
+            if op != "list" { try check(op, fields, [smsRow], accepted: false) }
+        }
+        try check("recent", address, [sentStatus, receivedSMS], accepted: true)
+        try check("recent", ["service": "sms", "contact": "Zoë"], [sentSMS, receivedSMS], accepted: true)
+        try check("recent", address, [], ambiguous, accepted: true)
+        try check("recent", address, [other.merging(sms) { _, v in v }, receivedSMS], accepted: false)
+        try check("recent", address, [incoming.merging(sms) { _, v in v }], accepted: false)
+        try check("recent", sms, [sentStatus], accepted: false)
+        try check("recent", [:], [receivedSMS], accepted: false)
+        try check("recent", address, [receivedSMS.merging(["service": "imessage"]) { _, v in v }], accepted: false)
+        for status in ["unknown", "sent", "delivered"] {
+            let update: Object = ["send_status": status]
+            try check("recent", address, [sentSMS.merging(update) { _, v in v }], accepted: true)
+            try check("recent", address, [receivedSMS.merging(update) { _, v in v }], accepted: false)
+            try check("recent", scoped, [second.merging(update) { _, v in v }], accepted: false)
+        }
+        for status: Any in [true, NSNull(), "read", "pending", "Sent", ""] {
+            let update: Object = ["send_status": status]
+            try check("recent", address, [sentSMS.merging(update) { _, v in v }], accepted: false)
+            try check("conversations", sms, [thread(5, smsPreview.merging(update) { _, v in v })], accepted: false)
+        }
+        print("PASS service-specific reads, SMS addresses, previews and outgoing-only status")
     }
 
     static func main() throws {

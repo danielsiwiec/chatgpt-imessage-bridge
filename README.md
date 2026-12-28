@@ -1,6 +1,6 @@
 # ChatGPT iMessage Bridge
 
-Sync iMessage conversations with ChatGPT on demand. Ask for your latest text, catch up on a conversation, or search for something someone sent you. An optional reply workflow lets you review a draft in ChatGPT and send it through Messages on your Mac.
+Sync iMessage and SMS conversations with ChatGPT on demand. Ask for your latest text, catch up on a conversation, or search for something someone sent you. An optional reply workflow lets you review a draft in ChatGPT and send it through Messages on your Mac.
 
 **[Set up the plugin](docs/setup.md) · [Explore the tools](docs/tools.md) · [Understand the privacy model](SECURITY.md)**
 
@@ -11,6 +11,8 @@ Sync iMessage conversations with ChatGPT on demand. Ask for your latest text, ca
 | “Check my last iMessage.” | The latest incoming text, even if you replied more recently |
 | “Show me the last five messages from Alex.” | Both sides of the exchange in chronological order |
 | “Which conversations have been active lately?” | One preview per conversation |
+| “Check my latest SMS.” | The latest incoming SMS synced to the Mac |
+| “Show both sides of my SMS conversation with Alex.” | Recent SMS texts and your replies in time order |
 | “What’s unread?” | Incoming texts that stay unread |
 | “Find the message about the train tickets.” | Matching texts with senders and timestamps |
 | “Draft a reply to Alex saying I’ll be there at six.” | An unsent draft addressed to Alex, when sending is enabled and the name matches one person |
@@ -53,12 +55,12 @@ ChatGPT is instructed to confirm every recipient and read the entire message ver
 
 Drafts expire after three minutes. A send checks the original text, recipients, account and route again and allows one attempt. A submitted result means Messages accepted the request. Delivery is unconfirmed.
 
-You can also [enable SMS](docs/setup.md#optional-sms) for saved contacts, full international phone numbers and four- to six-digit short codes. Ask for SMS explicitly. The Mac needs a verified SMS account in Messages and an active paired iPhone with text message forwarding. You can limit SMS to one five-digit code if you prefer.
+You can also [enable SMS sending](docs/setup.md#optional-sms) for saved contacts, full international phone numbers and four- to six-digit short codes. Ask for SMS explicitly. The Mac needs a verified SMS account in Messages and an active paired iPhone with text message forwarding. You can limit SMS to one five-digit code if you prefer.
 
 ## Scope
 
 - One active macOS user, one private relay and one enrolled Mac. The Mac must be awake, online and logged in.
-- Reads cover text iMessages only. SMS supports one outgoing recipient at a time. Check SMS replies in Messages. Attachments, reactions, edits, deletions and group creation are outside this plugin.
+- Reads cover iMessage and SMS texts. Ask for SMS explicitly to see synced replies. SMS sending supports one recipient at a time. Attachments, reactions, edits, deletions and group creation are outside this plugin.
 - macOS 13 is the app’s build target. Messages uses a private database format and macOS updates can affect reading or routing.
 - The default test suite uses synthetic conversations. It builds and verifies a temporary app on macOS without launching it or touching a live inbox.
 

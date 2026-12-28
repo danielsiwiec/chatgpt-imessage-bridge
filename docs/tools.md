@@ -11,11 +11,20 @@ Ask for the information you want. The plugin defines the following tools for Cha
 | `recent_messages` | `{"contact":"Alex","limit":5}` | Last five texts in the direct conversation, including your replies, in time order |
 | `recent_messages` | `{"chat_id":42,"direction":"received"}` | Only messages received in a specific thread |
 | `recent_messages` | `{"view":"conversations","limit":3}` | Three recently active threads with one preview per thread |
+| `recent_messages` | `{"service":"sms","direction":"received","limit":3}` | Latest three incoming SMS texts |
+| `recent_messages` | `{"service":"sms","sms_address":"01234","direction":"received","limit":1}` | Most recent reply from the exact short code |
+| `recent_messages` | `{"service":"sms","contact":"Alex"}` | Both sides of a direct SMS conversation |
 | `find_conversations` | `{"match":"Book club"}` | Matching conversation metadata without message bodies |
 | `conversation_history` | `{"chat_id":42,"before_id":100}` | A page of earlier texts in that conversation, newest first |
 | `unread_messages` | `{"limit":10}` | Unread incoming messages, with read state preserved |
 | `search_imessages` | `{"query":"train tickets","chat_id":42}` | Literal text search in a bounded window |
 | `connection_status` | `{}` | Local access flags without message content |
+
+The five conversation tools accept `service`. Omit it for iMessage or set it to `sms` for SMS. The service filter uses each message’s recorded service even in a shared thread. Keep the same service when paging through history. Read requests leave unread flags untouched.
+
+For one direct SMS exchange, use `recent_messages` with `service="sms"` and exactly one of `sms_address`, `contact` or `chat_id`. Supply a four- to six-digit short code or a full international number for `sms_address`. Keep leading zeros. The default shows the latest five texts from both sides.
+
+To verify a particular outgoing SMS, select its address, set `direction="sent"`, and match the text and timestamp. The local record can show `send_status="sent"` or `"delivered"`. Only the latter carries a delivery indication. Neither proves someone read the message. Missing or unknown status cannot confirm a send. Failed or unsent texts are filtered out. Never retry based on a missing result.
 
 Use `direction` to choose `received`, `sent` or `both`. Filtering happens before the limit. A contact or chat selection defaults to both sides. The conversations view defaults to both directions across the inbox and does not accept a contact or chat selector. For a person, use the name as given. Ask the user to choose if several conversations match. Never guess an address or identity from a masked handle.
 
@@ -36,7 +45,7 @@ For a successful single-recipient lookup by `contact`, the relay returns the sub
 
 ## Reviewing an SMS
 
-Use these tools for an explicit SMS request after [enabling SMS](setup.md#optional-sms) on both sides. They support a single destination. Restricted installations accept only the configured five-digit code. There is no SMS inbox, group SMS or automatic switch between services.
+Use these tools for an explicit SMS request after [enabling SMS](setup.md#optional-sms) on both sides. They support a single destination. Restricted installations accept only the configured five-digit code. Group SMS sending and automatic switching between services are unavailable.
 
 Call `prepare_sms` with the full `text` and **exactly one** of the following fields.
 

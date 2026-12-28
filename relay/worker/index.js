@@ -63,6 +63,21 @@ const limit = { type: 'integer', minimum: 1, maximum: 20 }
 const match = { type: 'string', minLength: 1, maxLength: 128 }
 const id = { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER }
 const direction = { type: 'string', enum: ['received', 'sent', 'both'] }
+const service = {
+  type: 'string',
+  enum: ['imessage', 'sms'],
+  default: 'imessage',
+  description: 'Read one service. Specify sms for SMS texts, including short codes. Keep the same service when following up.',
+}
+const smsAddressPattern = /^(?:\+[1-9][0-9]{6,14}|[0-9]{4,6})$/
+const smsAddress = {
+  type: 'string',
+  minLength: 4,
+  maxLength: 16,
+  pattern: smsAddressPattern.source,
+  description:
+    'For service=sms and view=messages only. Use the exact 4 to 6 digit short code, including leading zeros, or international number with + and country code. Omit contact and chat_id.',
+}
 const contact = {
   ...match,
   minLength: 2,
@@ -102,8 +117,10 @@ const inboxTools = [
   ),
   inboxTool(
     'recent',
-    "Get recent iMessages in a single call. For recent texts from or with a person, pass their name directly as contact. Show both sides in time order with sender, original text and timestamp, labeling my replies You. Use received only if the user explicitly wants just their messages. If ambiguous, ask which candidate, then use its chat_id. Never guess, expand a failed lookup, or fetch history first. For 'my last iMessage' use {}. For my inbox use view=conversations.",
+    "Get recent iMessages or SMS in one call. For 'my last iMessage' use {}. For an inbox use view=conversations. For one thread pass contact by name, chat_id or sms_address. Show both sides in time order with sender, original text and timestamp. Label my replies You. Use received only for incoming texts. To check an outgoing SMS, use service=sms and direction=sent. Match destination, text and time. Report send_status as recorded by Messages. Only delivered indicates delivery. Missing or unknown status cannot confirm sending. Never resend. If ambiguous ask which chat_id. Never guess, expand a failed lookup or fetch history first.",
     {
+      service,
+      sms_address: smsAddress,
       contact,
       chat_id: {
         ...id,
@@ -114,46 +131,46 @@ const inboxTools = [
         enum: ['messages', 'conversations'],
         default: 'messages',
         description:
-          'messages returns individual texts. conversations shows one preview per chat across the inbox, up to 240 characters, without contact or chat_id.',
+          'messages returns individual texts. conversations shows one preview per chat across the inbox, up to 240 characters, without contact, chat_id or sms_address.',
       },
       limit: {
         ...limit,
         description:
-          'Count of texts in total or number of previews. Defaults to 5 for a contact, selected chat or inbox. Otherwise 1 for the latest message, request 5 for plural.',
+          'Count of texts in total or number of previews. Defaults to 5 for one thread or an inbox. Otherwise 1 for the latest message, request 5 for plural.',
       },
       direction: {
         ...direction,
         description:
-          'Defaults to both sides for a contact, selected chat or inbox, received for unfiltered individual messages. Use sent for my own texts only.',
+          'Defaults to both sides for one thread or an inbox, received for unfiltered individual messages. Use sent for my own texts only.',
       },
     },
   ),
   inboxTool(
     'unread',
-    'Read only unread incoming iMessages, optionally in one chat. Leaves messages unread.',
-    { limit, chat_id: id },
+    'Read only unread incoming iMessages or SMS, optionally in one chat. Leaves messages unread.',
+    { service, limit, chat_id: id },
   ),
   inboxTool(
     'list',
-    'Look up conversation metadata without reading texts, by saved name or chat title. For recent iMessages from a person use recent_messages with contact directly. For inbox previews use recent_messages with view=conversations.',
-    { limit, match },
+    'Look up iMessage or SMS conversation metadata without reading texts, by saved name or chat title. For recent texts from a person use recent_messages with contact directly. For inbox previews use recent_messages with view=conversations.',
+    { service, limit, match },
   ),
   inboxTool(
     'history',
-    'Read older iMessages in a known conversation, newest first. Use its exact chat_id and the oldest message ID already shown as before_id. For the latest texts with a person use recent_messages with contact directly.',
-    { chat_id: id, limit, before_id: id },
+    'Read older iMessages or SMS in a known conversation, newest first. Use its exact chat_id and the oldest message ID already shown as before_id. For the latest texts with a person use recent_messages with contact directly.',
+    { service, chat_id: id, limit, before_id: id },
     ['chat_id'],
   ),
   inboxTool(
     'search',
-    'Find literal text in a bounded window of iMessages, optionally in one chat. Use find_conversations if you need to find a chat by saved name.',
-    { query: match, limit, chat_id: id },
+    'Find literal text in a bounded window of iMessages or SMS, optionally in one chat. Use find_conversations if you need to find a chat by saved name.',
+    { service, query: match, limit, chat_id: id },
     ['query'],
   ),
 ]
 for (const t of inboxTools.slice(1))
   t.description +=
-    ' Use directly on request without a connection check. Read-only iMessage results, up to 20. Latest first except for a recent exchange with one contact or chat. Prefer saved names. Never guess identities from masked addresses.'
+    ' Use service=sms for SMS and omit it for iMessage. Read up to 20 directly without a connection check. Latest first except for a recent exchange in one thread. Prefer saved names. Never guess identities from masked addresses.'
 const address = {
   type: 'string',
   minLength: 3,
@@ -376,6 +393,7 @@ function valid(schema, args) {
       if (!Object.hasOwn(schema.properties, k)) return false
       const p = schema.properties[k]
       if (p === address) return handle(v)
+      if (p === smsAddress) return typeof v === 'string' && smsAddressPattern.test(v)
       if (p === smsPhone) return validSMSPhone(v)
       if (p === shortCode) return typeof v === 'string' && codePattern.test(v)
       if (p === pinnedCode) return typeof v === 'string' && pinnedPattern.test(v)
@@ -402,11 +420,13 @@ function valid(schema, args) {
 
 // Translate one validated request into exactly one existing reader job.
 // Direction and limit depend on the view. Never send the public view flag.
+const hasThread = (args) =>
+  args.contact !== undefined || args.chat_id !== undefined || args.sms_address !== undefined
 function readerJob(op, args) {
   if (op !== 'recent') return { op, args }
   const { view, ...params } = args
   const grouped = view === 'conversations'
-  const thread = params.contact !== undefined || params.chat_id !== undefined
+  const thread = hasThread(params)
   return {
     op: grouped ? 'conversations' : 'recent',
     args: {
@@ -416,8 +436,11 @@ function readerJob(op, args) {
     },
   }
 }
-const previewJob = { required: ['limit', 'direction'], properties: { limit, direction } }
-const recentJob = { required: previewJob.required, properties: { limit, direction, contact, chat_id: id } }
+const previewJob = { required: ['limit', 'direction'], properties: { limit, direction, service } }
+const recentJob = {
+  required: previewJob.required,
+  properties: { ...previewJob.properties, contact, chat_id: id, sms_address: smsAddress },
+}
 const validContact = (name) => /^[\p{L}\p{M} .’'-]+$/u.test(name) && /\p{L}\p{M}*\p{L}/u.test(name)
 function inboxJob(op, args, { allowSend, sms }) {
   if (isSMS(op)) {
@@ -435,6 +458,8 @@ function inboxJob(op, args, { allowSend, sms }) {
   if (op === 'conversations') return valid(previewJob, args)
   if (op === 'recent') {
     if (!valid(recentJob, args)) return false
+    if (args.sms_address !== undefined)
+      return args.service === 'sms' && args.contact === undefined && args.chat_id === undefined
     if (args.contact === undefined) return true
     return args.chat_id === undefined && validContact(args.contact)
   }
@@ -565,9 +590,20 @@ const previewFields = {
   sender_name: validName,
 }
 const conversationFields = { ...chatFields, preview: (p) => fields(p, previewFields) }
-function checkMessage(row, dir) {
+// Keep iMessage projections unchanged. SMS evidence belongs to an individual
+// message, including a preview, never to the containing chat or a candidate.
+const smsFields = {
+  service: (s) => s === 'sms',
+  send_status: (s) => ['sent', 'delivered', 'unknown'].includes(s),
+}
+const smsMessageFields = { ...messageFields, ...smsFields }
+const smsPreviewFields = { ...previewFields, ...smsFields }
+const smsConversationFields = { ...chatFields, preview: (p) => fields(p, smsPreviewFields) }
+function checkMessage(row, dir, sms) {
   if (
     !['id', 'from_me', 'sent_at', 'text'].every((k) => Object.hasOwn(row, k)) ||
+    (sms && !Object.hasOwn(row, 'service')) ||
+    (!row.from_me && Object.hasOwn(row, 'send_status')) ||
     (row.from_me && ['sender', 'sender_name', 'unread'].some((k) => Object.hasOwn(row, k))) ||
     (dir === 'received' && row.from_me) ||
     (dir === 'sent' && !row.from_me)
@@ -674,10 +710,13 @@ function inboxResult(op, args, result, policy) {
     list = op === 'list' || conversations
   const key = list ? 'chats' : 'messages',
     data = result.data
-  const scoped = op === 'recent' && (args.chat_id !== undefined || args.contact !== undefined)
-  if (scoped && args.contact !== undefined && record(data) && Object.hasOwn(data, 'resolution'))
+  const sms = args.service === 'sms'
+  const scoped = op === 'recent' && hasThread(args)
+  if (scoped && args.chat_id === undefined && record(data) && Object.hasOwn(data, 'resolution'))
     return contactResolution(data)
-  const schema = conversations ? conversationFields : list ? chatFields : messageFields
+  let schema = sms ? smsMessageFields : messageFields
+  if (conversations) schema = sms ? smsConversationFields : conversationFields
+  else if (list) schema = chatFields
   if (
     !fields(data, { [key]: Array.isArray, truncated: bool }) ||
     !Object.hasOwn(data, key) ||
@@ -701,10 +740,10 @@ function inboxResult(op, args, result, policy) {
         (row.unread !== undefined && (row.unread !== true || p.unread !== true))
       )
         throw Error()
-      checkMessage(p, args.direction)
+      checkMessage(p, args.direction, sms)
       previews.add(p.id)
     } else {
-      checkMessage(row, args.direction)
+      checkMessage(row, args.direction, sms)
       if (scoped && (!positive(row.chat_id) || row.chat_id !== data.messages[0].chat_id)) throw Error()
       if (
         (op === 'unread' && (row.from_me || row.unread !== true)) ||
@@ -990,7 +1029,8 @@ export function createRelay({
         if (isSubmission(job.op) && result.error && !rejectedBeforeSend(job.op, result.error))
           return reply('send_uncertain_do_not_retry_check_messages')
         if (result.error) return reply(result.error)
-        return reply(JSON.stringify({ source: isSMS(job.op) ? 'SMS' : 'iMessage', data: result.data }), false)
+        const source = isSMS(job.op) || job.args.service === 'sms' ? 'SMS' : 'iMessage'
+        return reply(JSON.stringify({ source, data: result.data }), false)
       } catch {
         return reply(
           isSubmission(job.op) ? 'send_uncertain_do_not_retry_check_messages' : 'messages_unavailable',

@@ -126,6 +126,7 @@ function assertPrivate() {
     registration.key,
     'Fixture text',
     '"short_code"',
+    '"sms_address"',
     '"recipient"',
     '"contact"',
     'Fixture query',
@@ -311,7 +312,8 @@ const defaults = {
   conversations: { direction: 'both', limit: 5 },
 }
 const scopedDefaults = { direction: 'both', limit: 5 }
-const isScoped = (op, args) => op === 'recent' && (args?.contact !== undefined || args?.chat_id !== undefined)
+const isScoped = (op, args) =>
+  op === 'recent' && (args?.contact !== undefined || args?.chat_id !== undefined || args?.sms_address !== undefined)
 const byName = { contact: 'Fixture Person' }
 const scopedRow = { ...incomingRow, peer: '…0123', chat_name: 'Fixture person' }
 const scopedPage = { messages: [scopedRow], truncated: false }
@@ -396,13 +398,28 @@ for (const t of catalog.tools) {
   assert.match(t.description, /iMessage/)
   assert.doesNotMatch(t.description, /fictional|sample|simulat/i)
   const { properties, required } = t.inputSchema
+  if (t.name === 'connection_status') {
+    assert.deepEqual(properties, {})
+    continue
+  }
+  assert.match(t.description, /service=sms/)
+  assert.deepEqual(properties.service.enum, ['imessage', 'sms'])
+  assert.equal(properties.service.default, 'imessage')
+  assert.ok(!required.includes('service'))
   if (t.name !== 'recent_messages') {
     assert.ok(!Object.hasOwn(properties, 'view'))
     assert.ok(!Object.hasOwn(properties, 'contact'))
+    assert.ok(!Object.hasOwn(properties, 'sms_address'))
     continue
   }
   assert.deepEqual(required, [])
-  assert.deepEqual(Object.keys(properties).sort(), ['chat_id', 'contact', 'direction', 'limit', 'view'])
+  assert.deepEqual(Object.keys(properties).sort(), [
+    'chat_id', 'contact', 'direction', 'limit', 'service', 'sms_address', 'view',
+  ])
+  assert.equal(properties.sms_address.type, 'string')
+  assert.match(t.description, /send_status/)
+  assert.match(t.description, /Only delivered indicates delivery/)
+  assert.match(t.description, /Never resend/)
   assert.equal(properties.contact.type, 'string')
   assert.equal(properties.contact.minLength, 2)
   assert.equal(properties.contact.maxLength, 128)
@@ -1059,8 +1076,66 @@ assert.equal(jobCount(), beforePhoneTimeout + 1)
 assert.equal(mailbox(), undefined)
 console.log('PASS SMS by name, exact number or short code, exclusive configuration and validated replies')
 
+// Reads work with sending disabled. Explicit service selectors reach the
+// device unchanged. Default iMessage jobs retain their original wire shape.
+const smsRead = { service: 'sms' }
+const smsThread = { ...smsRead, sms_address: '01234' }
+const smsIncoming = { ...scopedRow, ...smsRead }
+const smsOutgoing = { ...outgoingRow, ...smsRead, send_status: 'sent' }
+const smsPreview = { ...preview, ...smsRead }
+const smsReplyPreview = { ...group.preview, ...smsRead, send_status: 'delivered' }
+const beforeReadErrors = jobCount()
+for (const [op, args] of inboxCases) {
+  for (const service of [null, '', 'SMS', 'rcs', 'imessage ', false, ['sms'], {}])
+    error(await callInbox(op, { ...args, service }), 'invalid_or_disabled_operation')
+  if (op !== 'recent')
+    error(await callInbox(op, { ...args, ...smsThread }), 'invalid_or_disabled_operation')
+}
+for (const [op, args] of [['status', {}], ['draft', proposal], ['submit_draft', submission], ...smsOperations])
+  error(await callInbox(op, { ...args, ...smsRead }, owner, generalSMS), 'invalid_or_disabled_operation')
+for (const args of [
+  { sms_address: code },
+  { ...smsThread, service: 'imessage' },
+  { ...smsThread, ...byName },
+  { ...smsThread, chat_id: 7 },
+  { ...smsThread, view: 'conversations' },
+  ...[...invalidNumbers, '123', '1234567', '１２３４', '1234\n', ' 1234', 1234, ''].map(
+    (sms_address) => ({ ...smsRead, sms_address }),
+  ),
+])
+  error(await callInbox('recent', args), 'invalid_or_disabled_operation')
+for (const viewer of ['', 'another-viewer']) error(await callInbox('recent', smsThread, viewer), 'owner_required')
+assert.equal(jobCount(), beforeReadErrors)
+
 for (const [op, args, data] of [
   ...inboxCases,
+  ...inboxCases.slice(1).map(([op, args, data]) => [op, { ...args, service: 'imessage' }, data]),
+  ['recent', smsRead, { messages: [smsIncoming], truncated: true }],
+  ['recent', { ...smsRead, ...byName }, { messages: [smsIncoming, smsOutgoing], truncated: false }],
+  ['recent', { ...smsRead, chat_id: 7 }, { messages: [smsIncoming, smsOutgoing], truncated: false }],
+  ...['0123', '01234', '012345', exampleRecipient].map((sms_address) => [
+    'recent',
+    { ...smsRead, sms_address },
+    { messages: [smsIncoming, smsOutgoing], truncated: false },
+  ]),
+  ['recent', { ...smsThread, direction: 'received', limit: 1 }, { messages: [smsIncoming], truncated: true }],
+  ...['sent', 'delivered', 'unknown', undefined].map((send_status) => [
+    'recent',
+    { ...smsThread, view: 'messages', direction: 'sent', limit: 1 },
+    { messages: [{ ...outgoingRow, ...smsRead, ...(send_status ? { send_status } : {}) }], truncated: false },
+  ]),
+  ...[smsThread, { ...smsRead, ...byName }].flatMap((args) =>
+    [ambiguous, incomplete, missing].map((data) => ['recent', args, data]),
+  ),
+  ['unread', smsRead, { messages: [smsIncoming] }],
+  ['list', { ...smsRead, match: 'Fi' }, { chats: [chat], truncated: false }],
+  ['history', { ...smsRead, chat_id: 7 }, { messages: [smsIncoming, smsOutgoing] }],
+  ['search', { ...smsRead, query: 'Fixture' }, { messages: [smsIncoming] }],
+  [
+    'conversations',
+    smsRead,
+    { chats: [{ ...direct, preview: smsPreview }, { ...group, preview: smsReplyPreview }], truncated: false },
+  ],
   ['recent', undefined, { messages: [{ ...incomingRow, unread: false }], truncated: false }],
   ['recent', { view: 'messages' }, { messages: [incomingRow], truncated: true }],
   [
@@ -1155,9 +1230,44 @@ for (const [op, args, data] of [
       : isScoped(op, args)
         ? { ...data, messages: [...data.messages].reverse() }
         : data
-  assert.deepEqual(success(await inboxResponse(op, args, { data })), { source: 'iMessage', data: expected })
+  const sms = args?.service === 'sms'
+  const result = await inboxResponse(op, args, { data }, sms ? {} : sending)
+  assert.deepEqual(success(result), { source: sms ? 'SMS' : 'iMessage', data: expected })
 }
 for (const [op, args, fields] of [
+  // Mismatched services, unsafe status claims, raw addresses and mixed
+  // conversations invalidate the whole result, including nested previews.
+  ...[{}, { service: 'imessage' }].flatMap((args) => [
+    ['recent', args, { data: { messages: [smsIncoming], truncated: false } }],
+    ['recent', { ...args, direction: 'sent' }, { data: { messages: [{ ...outgoingRow, send_status: 'sent' }], truncated: false } }],
+    ['conversations', args, { data: { chats: [{ ...direct, preview: smsPreview }], truncated: false } }],
+  ]),
+  ...[
+    [incomingRow],
+    [smsIncoming, outgoingRow],
+    [{ ...smsIncoming, service: 'imessage' }],
+    [{ ...smsIncoming, service: 'SMS' }],
+    [{ ...smsIncoming, send_status: 'sent' }],
+    [{ ...smsIncoming, sender: '01234' }],
+    [{ ...smsIncoming, peer: exampleRecipient }],
+    [{ ...smsIncoming, chat_id: undefined }],
+    [smsIncoming, { ...smsOutgoing, chat_id: 8 }],
+    ...['read', 'submitted', 'failed', 'Sent', true, null, {}].map((send_status) => [
+      { ...smsOutgoing, send_status },
+    ]),
+  ].map((messages) => ['recent', smsThread, { data: { messages, truncated: false } }]),
+  ['recent', smsThread, { data: { ...ambiguous, candidates: [{ ...choices[0], ...smsRead }, choices[1]] } }],
+  ['list', smsRead, { data: { chats: [{ ...chat, ...smsRead }] } }],
+  ['search', { ...smsRead, query: 'Fixture' }, { data: { messages: [incomingRow] } }],
+  ['history', { ...smsRead, chat_id: 7 }, { data: { messages: [outgoingRow] } }],
+  ['unread', smsRead, { data: { messages: [incomingRow] } }],
+  ...[
+    direct,
+    { ...direct, ...smsRead, preview: smsPreview },
+    { ...direct, preview: { ...smsPreview, send_status: 'sent' } },
+    { ...group, preview: { ...smsReplyPreview, service: 'imessage' } },
+    { ...group, preview: { ...smsReplyPreview, send_status: 'submitted' } },
+  ].map((row) => ['conversations', smsRead, { data: { chats: [row], truncated: false } }]),
   ['status', {}, { data: { ...statusFlags, text: 'Fixture text' } }],
   ['recent', {}, { data: { chats: [] } }],
   ['recent', {}, { error: 'private_error' }],
@@ -1351,6 +1461,7 @@ for (const code of ['invalid_arguments', 'read_failed'])
 console.log(
   'PASS one job per lookup, contact and chat scopes, safe disambiguation, distinct chat previews and masked identities',
 )
+console.log('PASS SMS reads, address scope, outgoing status and service separation across all views')
 
 // The fake clock lets the device wait for work without a real connection.
 const countPoll = {
@@ -1377,6 +1488,20 @@ const queueInbox = (op = 'recent', args = defaults.recent) => {
   return packet
 }
 const clearQueue = () => sql.exec('DELETE FROM bridge_mailbox')
+for (const [op, args] of [
+  ['recent', { ...defaults.recent, service: 'rcs' }],
+  ['recent', { ...defaults.recent, sms_address: '01234' }],
+  ['recent', { ...defaults.recent, ...smsThread, ...byName }],
+  ['recent', { ...defaults.recent, ...smsThread, chat_id: 7 }],
+  ['conversations', { ...defaults.conversations, ...smsThread }],
+  ['unread', smsThread],
+]) {
+  time++
+  queueInbox(op, args)
+  await check(poll(inboxPollPacket()), 403)
+  assert.equal(mailbox().state, 'queued')
+  clearQueue()
+}
 // A pending write from an earlier configuration can never be claimed after opt-out.
 for (const [op, args] of [['draft', proposal], ['submit_draft', submission], ...smsOperations]) {
   time++
@@ -1536,6 +1661,15 @@ if (flag === '--swift') {
   }
   for (const [args, data] of [
     [{}, { messages: [received], truncated: true }],
+    [{ service: 'imessage' }, { messages: [received], truncated: true }],
+    [smsRead, { messages: [{ ...received, ...smsRead }], truncated: true }],
+    [
+      smsThread,
+      {
+        messages: [{ ...received, ...smsRead }, { ...reply, ...smsRead, send_status: 'sent' }],
+        truncated: false,
+      },
+    ],
     [{ contact: 'Zoë Kim' }, { messages: [received, reply], truncated: false }],
     [
       { contact: 'Zoë' },
@@ -1556,7 +1690,10 @@ if (flag === '--swift') {
   ]) {
     const before = jobCount()
     asleep = swiftInbox
-    assert.deepEqual(success(await call('recent_messages', args, owner, sending)).data, data)
+    assert.deepEqual(success(await call('recent_messages', args, owner, sending)), {
+      source: args.service === 'sms' ? 'SMS' : 'iMessage',
+      data,
+    })
     assert.equal(jobCount() - before, 1)
   }
   asleep = swiftInbox
