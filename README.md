@@ -1,0 +1,67 @@
+# ChatGPT iMessage Bridge
+
+Sync iMessage conversations with ChatGPT on demand. Ask for your latest text, catch up on a conversation, or search for something someone sent you. An optional reply workflow lets you review a draft in ChatGPT and send it through Messages on your Mac.
+
+**[Set up the plugin](docs/setup.md) · [Explore the tools](docs/tools.md) · [Understand the privacy model](SECURITY.md)**
+
+## Try it in ChatGPT
+
+| Ask | What the bridge returns |
+| --- | --- |
+| “Check my last iMessage.” | The latest incoming text, even if you replied more recently |
+| “Show me the last five messages from Alex.” | Both sides of the exchange in chronological order |
+| “Which conversations have been active lately?” | One preview per conversation |
+| “What’s unread?” | Incoming texts that stay unread |
+| “Find the message about the train tickets.” | Matching texts with senders and timestamps |
+| “Draft a reply to Alex saying I’ll be there at six.” | An unsent draft and the exact destination, when sending is enabled |
+
+The first three requests each have a one-call path through `recent_messages`. If more than one conversation matches a name, the plugin can ask which one you mean.
+
+## How syncing works
+
+```mermaid
+flowchart LR
+    A[ChatGPT] <-->|Private MCP tools| B[Owner-only relay]
+    C[macOS app] <-->|Outbound HTTPS polling| B
+    C -->|Read-only queries| D[(Local Messages history)]
+    C -->|Name lookup| E[Contacts]
+    C -.->|Optional replies| F[Messages app]
+```
+
+Messages on the Mac supplies the conversation history. The bridge runs at login, makes outbound requests, and fetches a bounded result when you ask. It needs no inbound port or public address on the Mac. The relay keeps a single encrypted request slot. It does not maintain a copy of your inbox.
+
+**Requested content enters ChatGPT.** The relay also processes plaintext while handling a request. The local reader masks addresses and hides some sensitive texts, but it can miss private information. Draft review shows full recipient addresses.
+
+## Get started
+
+You need a Mac signed in to Messages, Python 3.11+, Xcode Command Line Tools, Node.js 24+, and access to a private ChatGPT Site with MCP, D1, runtime secrets and service access. Each installation has its own Site, account and credentials. The source here contains no hosted service or shared account.
+
+Run the offline checks from the repository root.
+
+```sh
+./scripts/test.sh
+```
+
+Follow the [installation guide](docs/setup.md) to publish your own private relay, enroll the Mac and connect the ChatGPT plugin. The first check can verify permissions without retrieving any messages.
+
+## Sending is optional
+
+New installs start **read-only**. Enabling replies requires a separate opt-in on the Mac and in the relay. ChatGPT is instructed to read back every recipient and the exact text, then wait for a yes, unless you explicitly waive review for that specific message. **ChatGPT enforces the conversation rule.** The app cannot verify what was displayed or spoken. Leave sending disabled if you need independent approval.
+
+Drafts expire after three minutes. A send checks the original text, recipients, account and route again and allows one attempt. A submitted result means Messages accepted the request. Delivery is unconfirmed.
+
+## Scope
+
+- One active macOS user, one private relay and one enrolled Mac. The Mac must be awake, online and logged in.
+- Text iMessages only. Attachments, reactions, edits, deletions, SMS and group creation are outside this plugin.
+- macOS 13 is the app’s build target. Messages uses a private database format and macOS updates can affect reading or routing.
+- The default test suite uses synthetic conversations. It builds and verifies a temporary app on macOS without launching it or touching a live inbox.
+
+| Directory | Purpose |
+| --- | --- |
+| [bridge/Sources](bridge/Sources) | Swift app, Keychain, local Contacts, relay protocol and optional Messages automation |
+| [bridge/reader](bridge/reader) | Isolated Python reader, text decoding and conversation matching |
+| [relay](relay) | ChatGPT Sites Worker, MCP tool definitions and D1 migration |
+| [scripts](scripts) | Local build, setup, login service and offline tests |
+
+This is an independent project. Apple and OpenAI do not maintain it.

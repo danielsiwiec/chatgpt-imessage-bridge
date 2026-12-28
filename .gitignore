@@ -1,0 +1,36 @@
+# Personal deployments and enrollment
+**/.openai/hosting.json
+.sites-checkout/
+.env
+.env.*
+.dev.vars*
+*.local
+*.pem
+*.p12
+*.key
+*credentials*.json
+*enrollment*.json
+*device*.json
+*.mobileprovision
+*.plist.local
+.DS_Store
+.AppleDouble
+# Local app, caches, diagnostics and databases
+*.app/
+.build/
+build/
+dist/
+node_modules/
+__pycache__/
+*.py[co]
+.venv/
+*.log
+*.db*
+*.sqlite*
+*.zip
+*.tar*
+*.dmg
+*.pkg
+*.xcuserstate
+xcuserdata/
+DerivedData/

@@ -1,0 +1,328 @@
+import CryptoKit
+import Foundation
+
+typealias Object = [String: Any]
+enum BridgeError: Error { case invalid, unavailable }
+
+func object(_ data: Data) throws -> Object {
+    guard let value = try JSONSerialization.jsonObject(with: data) as? Object else { throw BridgeError.invalid }
+    return value
+}
+
+// The signed configuration specifies only an HTTPS origin. A path, embedded
+// credentials or extra URL components must never affect the fixed endpoints.
+func relayOrigin(_ value: String) throws -> URL {
+    guard let parts = URLComponents(string: value), parts.scheme == "https",
+        parts.user == nil, parts.password == nil, parts.path.isEmpty,
+        parts.query == nil, parts.fragment == nil,
+        let host = parts.host, !host.isEmpty, host.utf8.count <= 253,
+        host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({
+            (1...63).contains($0.utf8.count) && !$0.hasPrefix("-") && !$0.hasSuffix("-")
+                && $0.utf8.allSatisfy({
+                    (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45
+                })
+        }),
+        (1...65535).contains(parts.port ?? 443),
+        value == "https://" + host + (parts.port.map { ":" + String($0) } ?? ""),
+        let url = parts.url
+    else { throw BridgeError.invalid }
+    return url
+}
+
+struct Enrollment {
+    let token: String
+    let key: SymmetricKey
+    let owner: String
+    let device: String
+
+    private static func validSecond(_ stamp: String) -> Bool {
+        guard stamp.utf8.count == 25,
+            stamp.range(
+                of:
+                    #"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9][+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00)\z"#,
+                options: .regularExpression) != nil
+        else { return false }
+        // Round-trip the calendar fields to reject dates normalized by Foundation.
+        let fields = String(stamp.prefix(19)) + "Z"
+        let formatter = ISO8601DateFormatter()
+        guard let date = formatter.date(from: fields) else { return false }
+        return formatter.string(from: date) == fields
+    }
+
+    private static func validateDisplayName(_ value: Any) throws {
+        guard let name = value as? String,
+            (1...128).contains(name.unicodeScalars.count),
+            !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            !name.unicodeScalars.contains(where: {
+                $0.value == 64
+                    || [.control, .format, .lineSeparator, .paragraphSeparator].contains(
+                        $0.properties.generalCategory)
+            }),
+            name.unicodeScalars.filter({ $0.properties.generalCategory == .decimalNumber }).count < 3
+        else { throw BridgeError.invalid }
+    }
+
+    init(_ data: Data) throws {
+        let info = try object(data)
+        guard Set(info.keys) == ["owner", "device", "token", "key"],
+            let token = info["token"] as? String, (16...8192).contains(token.utf8.count),
+            token.utf8.allSatisfy({ (33...126).contains($0) }),
+            let encoded = info["key"] as? String, let raw = Data(base64Encoded: encoded), raw.count == 32,
+            raw.base64EncodedString() == encoded,
+            let owner = info["owner"] as? String, (1...256).contains(owner.utf8.count),
+            owner.utf8.allSatisfy({ (33...126).contains($0) && $0 != 44 }),
+            let device = info["device"] as? String,
+            UUID(uuidString: device)?.uuidString.lowercased() == device
+        else { throw BridgeError.invalid }
+        self.token = token
+        self.key = SymmetricKey(data: raw)
+        self.owner = owner
+        self.device = device
+    }
+
+    // AES-GCM combined format is nonce || ciphertext || tag. Direction and
+    // packet type are authenticated so a poll can never act as a result or job.
+    func seal(_ kind: String, _ fields: Object) throws -> Data {
+        var value = fields
+        value["owner"] = owner
+        value["device"] = device
+        let body = try JSONSerialization.data(withJSONObject: value, options: .withoutEscapingSlashes)
+        guard body.count <= 46080,
+            let sealed = try AES.GCM.seal(
+                body, using: key, authenticating: Data(("imessage-bridge/1/" + kind).utf8)
+            ).combined
+        else { throw BridgeError.invalid }
+        return sealed.base64EncodedData()
+    }
+
+    func open(_ kind: String, _ packet: Data) throws -> Object {
+        guard packet.count <= 65536, let raw = Data(base64Encoded: packet) else { throw BridgeError.invalid }
+        let box = try AES.GCM.SealedBox(combined: raw)
+        let data = try AES.GCM.open(box, using: key, authenticating: Data(("imessage-bridge/1/" + kind).utf8))
+        let fields = try object(data)
+        guard fields["owner"] as? String == owner, fields["device"] as? String == device
+        else { throw BridgeError.invalid }
+        return fields
+    }
+
+    func poll(challenge: String, now: Int64) throws -> Data {
+        try seal("poll", ["time": now, "challenge": challenge])
+    }
+
+    private static func positiveID(_ value: Any?) -> Int64? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+            number == NSNumber(value: number.int64Value),
+            (1...9_007_199_254_740_991).contains(number.int64Value)
+        else { return nil }
+        return number.int64Value
+    }
+
+    // This wire format accepts a saved name only. A handle or search pattern
+    // must never be treated as a request for a contact's conversation.
+    private static func contactName(_ value: Any) -> Bool {
+        guard let text = value as? String, (2...128).contains(text.unicodeScalars.count) else { return false }
+        var letters = 0
+        var hasWord = false
+        for scalar in text.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .lowercaseLetter, .uppercaseLetter, .titlecaseLetter, .otherLetter, .modifierLetter:
+                letters += 1
+                if letters >= 2 { hasWord = true }
+            case .nonspacingMark, .spacingMark, .enclosingMark: continue
+            default:
+                guard " .-'’".unicodeScalars.contains(scalar) else { return false }
+                letters = 0
+            }
+        }
+        return hasWord
+    }
+
+    static func validInbox(_ op: String, _ args: Object) -> Bool {
+        if op == "draft" || op == "submit_draft" {
+            guard let text = args["text"] as? String, DraftBook.validText(text) else { return false }
+            if op == "draft" {
+                guard args.count == 2 else { return false }
+                if let value = args["recipient"] as? String { return DraftBook.handle(value) }
+                if let name = args["contact"] { return contactName(name) }
+                return positiveID(args["chat_id"]) != nil
+            }
+            guard Set(args.keys) == ["draft_id", "recipients", "text"], let id = args["draft_id"] as? String,
+                UUID(uuidString: id)?.uuidString.lowercased() == id,
+                let members = args["recipients"] as? [String], (1...20).contains(members.count),
+                members.allSatisfy(DraftBook.handle), members == members.sorted(),
+                Set(members.map { $0.lowercased() }).count == members.count
+            else { return false }
+            return true
+        }
+        let allowed: [String: Set<String>] = [
+            "status": [], "recent": ["limit", "direction", "contact", "chat_id"],
+            "conversations": ["limit", "direction"],
+            "unread": ["limit", "chat_id"],
+            "history": ["chat_id", "before_id", "limit"], "list": ["match", "limit"],
+            "search": ["query", "limit", "chat_id"],
+        ]
+        guard let fields = allowed[op], Set(args.keys).isSubset(of: fields),
+            args["contact"] == nil || args["chat_id"] == nil,
+            op != "history" || args["chat_id"] != nil,
+            op != "search" || args["query"] != nil
+        else { return false }
+        for (k, v) in args {
+            if k == "direction" {
+                guard let direction = v as? String, ["received", "sent", "both"].contains(direction)
+                else { return false }
+            } else if k == "contact" {
+                guard contactName(v) else { return false }
+            } else if k == "query" || k == "match" {
+                guard let text = v as? String, (1...128).contains(text.unicodeScalars.count),
+                    !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                    !text.unicodeScalars.contains(where: { $0.properties.generalCategory == .control })
+                else { return false }
+            } else {
+                guard let n = positiveID(v), k != "limit" || n <= 20 else { return false }
+            }
+        }
+        return true
+    }
+
+    private static func masked(_ handle: Any?) -> Bool {
+        guard let value = handle as? String else { return false }
+        let scalars = value.unicodeScalars
+        return value == "[email]"
+            || (scalars.count == 5 && scalars.first == "…"
+                && scalars.dropFirst().allSatisfy { (48...57).contains($0.value) })
+    }
+
+    private static func validateResolution(_ reply: Object) throws {
+        guard Set(reply.keys) == ["messages", "resolution", "truncated", "candidates"],
+            let messages = reply["messages"] as? [Object], messages.isEmpty,
+            let resolution = reply["resolution"] as? String,
+            ["ambiguous", "not_found", "incomplete"].contains(resolution),
+            let truncated = reply["truncated"] as? NSNumber, CFGetTypeID(truncated) == CFBooleanGetTypeID(),
+            truncated.boolValue == (resolution == "incomplete"),
+            let candidates = reply["candidates"] as? [Object],
+            resolution == "ambiguous" ? (2...10).contains(candidates.count) : candidates.isEmpty
+        else { throw BridgeError.invalid }
+        var ids = Set<Int64>()
+        for candidate in candidates {
+            guard Set(candidate.keys) == ["id", "name", "peer"],
+                let id = positiveID(candidate["id"]), ids.insert(id).inserted,
+                let name = candidate["name"] as? String, masked(candidate["peer"])
+            else { throw BridgeError.invalid }
+            try validateDisplayName(name)
+        }
+    }
+
+    private static func validateInboxPage(_ op: String, _ args: Object, _ reply: Object) throws {
+        if op == "recent" && args["contact"] != nil && reply["resolution"] != nil {
+            try validateResolution(reply)
+            return
+        }
+        let grouped = op == "conversations"
+        let field = op == "list" || grouped ? "chats" : "messages"
+        let limit = args["limit"] as? Int ?? 10
+        guard Set(reply.keys).isSubset(of: [field, "truncated"]),
+            let rows = reply[field] as? [Object], rows.count <= limit
+        else { throw BridgeError.invalid }
+        guard grouped || op == "recent" else { return }
+
+        // Reject a whole page on mismatch. Filtering after LIMIT could falsely
+        // report no messages when newer outgoing texts filled the page.
+        guard let direction = args["direction"] as? String,
+            let truncated = reply["truncated"] as? NSNumber, CFGetTypeID(truncated) == CFBooleanGetTypeID()
+        else { throw BridgeError.invalid }
+        var chats = Set<Int64>()
+        var messages = Set<Int64>()
+        var scopedID = positiveID(args["chat_id"])
+        for row in rows {
+            let message: Object
+            if grouped {
+                guard
+                    Set(row.keys).isSubset(of: [
+                        "id", "last_message_at", "name", "peer", "is_group", "unread", "preview",
+                    ]),
+                    let id = positiveID(row["id"]), chats.insert(id).inserted,
+                    let preview = row["preview"] as? Object,
+                    Set(preview.keys).isSubset(of: [
+                        "id", "from_me", "text", "sent_at", "unread", "sender", "sender_name",
+                    ]),
+                    let date = row["last_message_at"] as? String, date == preview["sent_at"] as? String,
+                    row["unread"] == nil || (row["unread"] as? Bool == true && preview["unread"] as? Bool == true),
+                    row["is_group"] as? Bool != true || row["peer"] == nil
+                else { throw BridgeError.invalid }
+                message = preview
+            } else {
+                guard
+                    Set(row.keys).isSubset(of: [
+                        "id", "chat_id", "from_me", "text", "sent_at", "unread", "sender", "sender_name",
+                        "chat_name", "peer",
+                    ]),
+                    row["chat_id"] == nil || positiveID(row["chat_id"]) != nil
+                else { throw BridgeError.invalid }
+                if args["contact"] != nil || scopedID != nil {
+                    guard let id = positiveID(row["chat_id"]), scopedID == nil || scopedID == id
+                    else { throw BridgeError.invalid }
+                    scopedID = id
+                }
+                message = row
+            }
+            guard let id = positiveID(message["id"]), messages.insert(id).inserted,
+                let mine = message["from_me"] as? NSNumber, CFGetTypeID(mine) == CFBooleanGetTypeID(),
+                direction == "both" || mine.boolValue == (direction == "sent"),
+                !mine.boolValue
+                    || (message["sender"] == nil && message["sender_name"] == nil && message["unread"] == nil),
+                let date = message["sent_at"] as? String, validSecond(date),
+                let text = message["text"] as? String,
+                (1...(grouped ? 240 : 1501)).contains(text.unicodeScalars.count)
+            else { throw BridgeError.invalid }
+            for case let flag? in [row["is_group"], row["unread"], message["unread"]] {
+                guard let number = flag as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID()
+                else { throw BridgeError.invalid }
+            }
+            for case let name? in [row["name"], row["chat_name"], message["sender_name"]] {
+                try validateDisplayName(name)
+            }
+            for case let handle? in [row["peer"], message["sender"]] {
+                guard masked(handle) else { throw BridgeError.invalid }
+            }
+        }
+    }
+
+    func answer(
+        _ packet: Data, challenge: String, now: () -> Int64, drafts: DraftBook? = nil,
+        read: (String, Object) throws -> Object
+    ) throws -> Data {
+        let assignment = try open("assignment", packet)
+        guard assignment["challenge"] as? String == challenge,
+            let inner = assignment["packet"] as? String
+        else { throw BridgeError.invalid }
+        let job = try open("job", Data(inner.utf8))
+        let start = now()
+        guard let ticket = job["ticket"] as? String,
+            UUID(uuidString: ticket)?.uuidString.lowercased() == ticket,
+            let deadline = job["deadline"] as? Int64, deadline > start + 500, deadline <= start + 10000,
+            let op = job["op"] as? String, let args = job["args"] as? Object,
+            Self.validInbox(op, args)
+        else { throw BridgeError.invalid }
+        var result: Object = ["ticket": ticket, "deadline": deadline]
+        do {
+            let reply: Object
+            if op == "draft" || op == "submit_draft" {
+                reply = drafts?.execute(op, args, deadline: deadline) ?? ["error": "scope_disabled"]
+            } else if op == "status" {
+                reply = try read(op, args)
+            } else {
+                var query = args
+                if op == "recent" || op == "conversations" {
+                    let latestOnly = op == "recent" && args["contact"] == nil && args["chat_id"] == nil
+                    query["direction"] = args["direction"] ?? (latestOnly ? "received" : "both")
+                    query["limit"] = args["limit"] ?? (latestOnly ? 1 : 5)
+                }
+                reply = try read("inbox_" + op, query)
+                if reply["error"] == nil { try Self.validateInboxPage(op, query, reply) }
+            }
+            if let error = reply["error"] as? String { result["error"] = error } else { result["data"] = reply }
+        } catch { result["error"] = "read_failed" }
+        guard now() < deadline else { throw BridgeError.invalid }
+        return try seal("result", result)
+    }
+}
