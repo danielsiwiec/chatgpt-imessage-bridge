@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // Only the single authenticated inbox loop owns this store. A restart destroys
@@ -57,6 +58,7 @@ final class DraftBook {
     private let now: () -> Int64
     private let lookup: (Object) throws -> Route
     private let lookupSMS: (Object) throws -> Route
+    private let smsReceipt: (Object) throws -> Object
     private let attempt: (Route, String, Int64) throws -> Bool
 
     enum Failure: Error { case ambiguous, missing, unavailable, invalid }
@@ -64,11 +66,13 @@ final class DraftBook {
     init(
         clock: @escaping () -> Int64, lookup: @escaping (Object) throws -> Route,
         lookupSMS: @escaping (Object) throws -> Route = { _ in throw Failure.invalid },
+        smsReceipt: @escaping (Object) throws -> Object = { _ in throw Failure.unavailable },
         attempt: @escaping (Route, String, Int64) throws -> Bool
     ) {
         now = clock
         self.lookup = lookup
         self.lookupSMS = lookupSMS
+        self.smsReceipt = smsReceipt
         self.attempt = attempt
     }
     private func fresh() -> String { UUID().uuidString.lowercased() }
@@ -225,8 +229,45 @@ final class DraftBook {
         guard let live = try? verified(d.destination, sms: op == "submit_sms"),
             live == d.route, now() + 500 < end
         else { return ["status": "blocked"] }
+        if let sms = live.sms {
+            return ["status": submitSMS(live, sms.address, d.text, end, deadline)]
+        }
         do {
             return ["status": try attempt(live, d.text, end) ? "submitted" : "blocked"]
         } catch { return ["status": "uncertain"] }
+    }
+
+    // A returned Apple event alone says nothing about the outgoing record.
+    // Take the baseline before the sole send. Only read-only checks may poll.
+    private func submitSMS(
+        _ route: Route, _ address: String, _ text: String, _ expires: Int64, _ deadline: Int64
+    ) -> String {
+        let start = now()
+        guard var query = try? smsReceipt(["address": address]),
+            Set(query.keys) == ["watermark", "since_ms", "store"],
+            let watermark = query["watermark"] as? NSNumber, CFGetTypeID(watermark) != CFBooleanGetTypeID(),
+            !CFNumberIsFloatType(watermark), watermark.int64Value >= 0,
+            let since = query["since_ms"] as? NSNumber, CFGetTypeID(since) != CFBooleanGetTypeID(),
+            !CFNumberIsFloatType(since), since.int64Value >= start, since.int64Value <= now(),
+            let store = query["store"] as? String,
+            store.range(of: #"\A[a-f0-9]{64}\z"#, options: .regularExpression) != nil,
+            now() + 500 < expires, now() + 2500 < deadline
+        else { return "blocked" }
+
+        query["address"] = address
+        query["sha256"] = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        do {
+            guard try attempt(route, text, expires) else { return "blocked" }
+        } catch {
+            // Even a timed-out Apple event can complete. Check the same
+            // baseline exactly as for an acknowledgement. Never send again.
+        }
+        let budget = deadline - now() - 1600
+        guard budget >= 0 else { return "unverified" }
+        query["wait_ms"] = min(3500, budget)
+        guard let proof = try? smsReceipt(query), proof.count == 1,
+            let result = proof["status"] as? String, ["sent", "failed"].contains(result)
+        else { return "unverified" }
+        return result
     }
 }

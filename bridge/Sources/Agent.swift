@@ -233,7 +233,8 @@ private func runLoopAgent(_ origin: URL, _ endpoint: Enrollment) async {
     var delay: UInt64 = 1
     var failures = 0
     let drafts = sendingEnabled
-        ? DraftBook(clock: nowMillis, lookup: lookupRoute, lookupSMS: lookupSMSRoute, attempt: attemptMessage)
+        ? DraftBook(clock: nowMillis, lookup: lookupRoute, lookupSMS: lookupSMSRoute,
+            smsReceipt: { try readLocal("sms_receipt", $0) }, attempt: attemptMessage)
         : nil
     while !Task.isCancelled {
         drafts?.prune()

@@ -23,6 +23,8 @@ Both the relay and Mac must opt in. Messages automation uses a fixed script with
 
 Sending SMS requires a separate opt-in on both sides. General SMS allows a single recipient by saved name, full international phone number or four- to six-digit short code. A saved name must resolve to one phone number. Confirm the SMS label, the name or exact destination and the entire text before sending. A contact lookup exposes the resolved phone number to ChatGPT even when the review uses only the name.
 
+When sending an SMS, the Mac checks the local Messages database before and after the attempt. It looks for a new outgoing SMS matching the exact destination and text. The relay receives only the resulting status. A delayed record can leave the outcome unverified, and a simultaneous identical send could make attribution ambiguous.
+
 For a narrower scope, configure the same single five-digit short code on both sides. That code appears in the install arguments and signed app resources. The bridge never switches between SMS and iMessage automatically. Group SMS sending is unavailable. The sending restriction does not limit reads. Explicit SMS reads can retrieve synchronized SMS messages, including sensitive texts that automated redaction may miss. Check uncertain outcomes in Messages and never retry automatically.
 
 ## Responding to an exposure

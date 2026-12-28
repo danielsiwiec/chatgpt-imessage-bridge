@@ -66,8 +66,13 @@ The conversational review is an instruction to ChatGPT. The bridge has no transc
 
 | Outcome | Meaning |
 | --- | --- |
-| `submitted` | The request was handed to Messages. Delivery is unknown. |
+| `sent` | SMS only. Messages marked a new outgoing SMS with the exact destination and text as sent. Delivery is unknown. |
+| `failed` | SMS only. Messages recorded a failure for the matching SMS. |
+| `unverified` | SMS only. The bridge could not confirm sending. Check Messages manually. |
+| `submitted` | iMessage only. The request was handed to Messages. Delivery is unknown. |
 | `blocked` | The bridge declined the submission. Verify the destination and settings. |
-| `uncertain` or timeout | The send may have occurred. Check Messages manually. Never retry automatically. |
+| `uncertain` or timeout | The send may have occurred. Check Messages manually. |
+
+The SMS check waits briefly for a matching record. Delayed or ambiguous evidence can produce `unverified`. The relay also returns `unverified` if an older app acknowledges an SMS request without checking the record. Never retry automatically or switch services.
 
 Reactions stay manual. The bridge does not attempt to select a message bubble through the user interface.

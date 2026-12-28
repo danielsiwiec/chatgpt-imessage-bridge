@@ -49,6 +49,12 @@ def request(payload, db, resources):
             else:
                 from database import status
             return status(db)
+        if op == "sms_receipt":
+            if __package__:
+                from .sms_receipt import sms_receipt
+            else:
+                from sms_receipt import sms_receipt
+            return sms_receipt(db, args)
         if op == "send_route":
             if __package__:
                 from .send_route import route

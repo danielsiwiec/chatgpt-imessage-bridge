@@ -191,15 +191,35 @@ enum MessagesAdapter {
                         if submitNow then
                             if not my samevalue(activeID, pinnedID) then return "blocked"
                         end if
-                        set exactTarget to participant targetAddress of chosenAccount
+                        -- Use an existing direct SMS chat when Messages can
+                        -- verify it. Never target a unified or group chat.
+                        set chatKey to "SMS;-;" & targetAddress
+                        set hasSMSChat to false
+                        try
+                            if exists chat id chatKey then
+                                set existingChat to chat id chatKey
+                                set existingID to get id of existingChat
+                                set hasSMSChat to my samevalue(existingID, chatKey)
+                            end if
+                        on error number -1728
+                            set hasSMSChat to false
+                        end try
+                        if hasSMSChat then
+                            set exactTarget to existingChat
+                            set peers to get handle of every participant of exactTarget
+                            if (count of peers) is not 1 then return "blocked"
+                            set observedHandle to item 1 of peers
+                        else
+                            set exactTarget to participant targetAddress of chosenAccount
+                            set observedHandle to get handle of exactTarget
+                        end if
+                        if not my samevalue(observedHandle, targetAddress) then return "blocked"
                         set routeAccount to get account of exactTarget
                         if (service type of routeAccount) is not SMS then return "blocked"
                         if (enabled of routeAccount) is not true then return "blocked"
                         if (connection status of routeAccount) is not connected then return "blocked"
                         set routeID to get id of routeAccount
                         if not my samevalue(routeID, activeID) then return "blocked"
-                        set observedHandle to get handle of exactTarget
-                        if not my samevalue(observedHandle, targetAddress) then return "blocked"
                     end tell
                     if not submitNow then return {"ready", activeID}
                     if (current date) is greater than or equal to expiresOn then return "blocked"

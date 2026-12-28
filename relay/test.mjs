@@ -741,7 +741,8 @@ for (const status of ['submitted', 'blocked', 'uncertain'])
     status,
   })
 const uncertain = 'send_uncertain_do_not_retry_check_messages'
-error(await inboxResponse('submit_draft', submission, { data: { status: 'delivered' } }), uncertain)
+for (const status of ['delivered', 'sent', 'failed', 'unverified'])
+  error(await inboxResponse('submit_draft', submission, { data: { status } }), uncertain)
 error(
   await inboxResponse('submit_draft', submission, { data: { status: 'submitted', text: 'fixture' } }),
   uncertain,
@@ -918,10 +919,23 @@ error(
   await inboxResponse('draft', proposal, { error: 'sms_route_unavailable' }, smsSettings),
   'messages_unavailable',
 )
-for (const status of ['submitted', 'blocked', 'uncertain'])
-  assert.deepEqual(success(await smsSubmit({ data: { status } })), { source: 'SMS', data: { status } })
-error(await smsSubmit({ data: { status: 'delivered' } }), uncertain)
-error(await smsSubmit({ data: { status: 'submitted', short_code: code } }), uncertain)
+async function checkSMSOutcomes(tools, submit) {
+  const tool = tools.find((t) => t.name === 'send_sms')
+  assert.match(tool.description, /Only sent means Messages marked this exact new SMS as sent/)
+  assert.match(tool.description, /Never claim delivery/)
+  assert.match(tool.description, /unverified, uncertain or timeout, say sending is unconfirmed/)
+  for (const status of ['sent', 'failed', 'unverified', 'blocked', 'uncertain'])
+    assert.deepEqual(success(await submit({ data: { status } })), { source: 'SMS', data: { status } })
+  assert.deepEqual(success(await submit({ data: { status: 'submitted' } })), {
+    source: 'SMS',
+    data: { status: 'unverified' },
+  })
+  for (const status of ['delivered', 'Sent', 'pending', true, null, {}])
+    error(await submit({ data: { status } }), uncertain)
+  for (const status of ['submitted', 'sent', 'failed'])
+    error(await submit({ data: { status, short_code: code } }), uncertain)
+}
+await checkSMSOutcomes(smsCatalog.tools, smsSubmit)
 error(await smsSubmit({ error: 'private_error' }), uncertain)
 const beforeSMSTimeout = jobCount()
 error(await callInbox('submit_sms', smsSubmission, owner, smsSettings), uncertain)
@@ -1044,7 +1058,7 @@ for (const destination of [
   assert.deepEqual(success(await generalDraft(args, data)), { source: 'SMS', data })
   assert.deepEqual(
     success(await inboxResponse('submit_sms', sendArgs, { data: { status: 'submitted' } }, generalSMS)),
-    { source: 'SMS', data: { status: 'submitted' } },
+    { source: 'SMS', data: { status: 'unverified' } },
   )
 }
 for (const contact of ['  Zoë ', '李明', 'Jo-Anne D’Angelo']) {
@@ -1071,7 +1085,9 @@ error(await generalDraft(phoneProposal, { ...phonePrepared, recipient: '+1202555
 error(await generalDraft(smsProposal, phonePrepared), 'messages_unavailable')
 error(await generalDraft(smsProposal, { ...smsPrepared, short_code: '55502' }), 'messages_unavailable')
 error(await inboxResponse('draft', proposal, { data: phonePrepared }, generalSMS), 'messages_unavailable')
-error(await inboxResponse('submit_sms', phoneSubmission, { data: { status: 'delivered' } }, generalSMS), uncertain)
+await checkSMSOutcomes(generalCatalog.tools, (fields) =>
+  inboxResponse('submit_sms', phoneSubmission, fields, generalSMS),
+)
 const beforePhoneTimeout = jobCount()
 error(await callInbox('submit_sms', phoneSubmission, owner, generalSMS), uncertain)
 assert.equal(jobCount(), beforePhoneTimeout + 1)

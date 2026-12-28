@@ -53,7 +53,7 @@ New installs start **read-only**. Enabling replies requires a separate opt-in on
 
 ChatGPT is instructed to confirm every recipient and read the entire message verbatim, then wait for a yes, unless you explicitly waive review for that specific message. **ChatGPT enforces the conversation rule.** The app cannot verify what was displayed or spoken. Leave sending disabled if you need independent approval.
 
-Drafts expire after three minutes. A send checks the original text, recipients, account and route again and allows one attempt. A submitted result means Messages accepted the request. Delivery is unconfirmed.
+Drafts expire after three minutes. A send checks the original text, recipients, account and route again and allows one attempt. For iMessage, `submitted` means the bridge handed the request to Messages. For SMS, the bridge checks the new outgoing record. Only `sent` confirms that Messages marked the exact SMS as sent. Neither result proves delivery.
 
 You can also [enable SMS sending](docs/setup.md#optional-sms) for saved contacts, full international phone numbers and four- to six-digit short codes. Ask for SMS explicitly. The Mac needs a verified SMS account in Messages and an active paired iPhone with text message forwarding. You can limit SMS to one five-digit code if you prefer.
 

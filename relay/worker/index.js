@@ -291,7 +291,8 @@ function smsTools(restricted) {
       (restricted ? 'short_code' : 'exactly one of recipient or short_code') +
       ' unchanged.' +
       review +
-      ' Submitted means handed to Messages. Never claim delivery. For uncertain results ask the user to check Messages.',
+      ' Only sent means Messages marked this exact new SMS as sent. Never claim delivery.' +
+      ' Report failed or blocked as such. For unverified, uncertain or timeout, say sending is unconfirmed and ask the user to check Messages.',
     {
       draft_id: { type: 'string', format: 'uuid', description: 'Single-use ID from prepare_sms.' },
       ...addresses,
@@ -699,8 +700,14 @@ function inboxResult(op, args, result, policy) {
           throw Error()
         return { data: { ...data, confirmation_name: args.contact.trim() } }
       }
-    } else if (Object.keys(data).length !== 1 || !['submitted', 'blocked', 'uncertain'].includes(data.status))
-      throw Error()
+    } else {
+      if (Object.keys(data).length !== 1) throw Error()
+      if (op === 'submit_sms') {
+        // Older apps only acknowledged the request to Messages.
+        if (data.status === 'submitted') return { data: { status: 'unverified' } }
+        if (!['sent', 'failed', 'unverified', 'blocked', 'uncertain'].includes(data.status)) throw Error()
+      } else if (!['submitted', 'blocked', 'uncertain'].includes(data.status)) throw Error()
+    }
     return { data }
   }
   if (Object.hasOwn(result, 'error')) {

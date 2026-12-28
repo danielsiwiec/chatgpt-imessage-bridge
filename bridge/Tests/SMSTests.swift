@@ -37,6 +37,10 @@ import Foundation
         var attempts = 0
         var candidate: Route? = sms
         var fail = false
+        var outcome = "sent"
+        var tracking = true
+        var preflights = 0
+        var checks = 0
         let drafts = DraftBook(
             clock: { now },
             lookup: { target in
@@ -48,6 +52,21 @@ import Foundation
                     throw DraftBook.Failure.invalid
                 }
                 return route
+            },
+            smsReceipt: { args in
+                precondition(args["address"] as? String == code)
+                if args.count == 1 {
+                    preflights += 1
+                    if !tracking { return ["error": "unavailable"] }
+                    return ["since_ms": now, "watermark": 8, "store": String(repeating: "b", count: 64)]
+                }
+                checks += 1
+                precondition(Set(args.keys) == ["address","since_ms","watermark","store","sha256","wait_ms"])
+                precondition(args["sha256"] as? String ==
+                    "4e002845e7b5dcde3c3f1ad28930f4ba1b6db8b85f8fd3f3e2d9308a788af098")
+                precondition(args["wait_ms"] as? Int64 == 3500)
+                if outcome == "unavailable" { throw DraftBook.Failure.unavailable }
+                return ["status": outcome]
             },
             attempt: { target, payload, _ in
                 precondition(target == sms && payload.utf8.elementsEqual(body.utf8))
@@ -96,15 +115,17 @@ import Foundation
         precondition(call("submit_sms", expired)["error"] as? String == "draft_unavailable")
         precondition(attempts == 0)
         let approved = prepare()
-        precondition(call("submit_sms", approved)["status"] as? String == "submitted")
+        precondition(call("submit_sms", approved)["status"] as? String == "sent")
         precondition(call("submit_sms", approved)["error"] as? String == "draft_unavailable")
         fail = true
+        outcome = "unverified"
         let uncertain = prepare()
-        precondition(call("submit_sms", uncertain)["status"] as? String == "uncertain")
+        precondition(call("submit_sms", uncertain)["status"] as? String == "unverified")
         precondition(call("submit_sms", uncertain)["error"] as? String == "draft_unavailable")
         precondition(attempts == 2)
         // Exercise the authenticated transport with the same fake attempt closure.
         fail = false
+        outcome = "sent"
         let fixture: Object = [
             "owner": "fixture", "device": UUID().uuidString.lowercased(),
             "token": String(repeating: "x", count: 32),
@@ -128,9 +149,24 @@ import Foundation
         var wire = args
         wire["draft_id"] = prepared["draft_id"]
         let sent = try roundTrip("submit_sms", wire)
-        precondition((sent["data"] as? Object)?["status"] as? String == "submitted")
+        precondition((sent["data"] as? Object)?["status"] as? String == "sent")
         let repeated = try roundTrip("submit_sms", wire)
         precondition(repeated["error"] as? String == "draft_unavailable" && attempts == 3)
+        precondition(preflights == 3 && checks == 3)
+        tracking = false
+        precondition(call("submit_sms", prepare())["status"] as? String == "blocked")
+        precondition(preflights == 4 && attempts == 3 && checks == 3)
+        tracking = true
+        for (proof, expected) in [("failed", "failed"), ("submitted", "unverified"),
+                                  ("unavailable", "unverified"), ("sent", "sent")] {
+            outcome = proof
+            fail = true  // An event timeout must never trigger another send.
+            let draft = prepare()
+            let before = attempts
+            precondition(call("submit_sms", draft)["status"] as? String == expected)
+            precondition(call("submit_sms", draft)["error"] as? String == "draft_unavailable")
+            precondition(attempts == before + 1 && checks == attempts)
+        }
         print(
             "PASS exact SMS route, one-use drafts, transport separation, account changes and no retry")
     }
@@ -187,6 +223,12 @@ import Foundation
                 if let short = target["short_code"] as? String { return route(short) }
                 return route(resolved)
             },
+            smsReceipt: { args in
+                if args.count == 1 {
+                    return ["since_ms": 100, "watermark": 0, "store": String(repeating: "0", count: 64)]
+                }
+                return ["status": "sent"]
+            },
             attempt: { target, text, _ in
                 precondition(target.sms != nil && text == body)
                 attempts += 1
@@ -233,7 +275,7 @@ import Foundation
         precondition(attempts == 0)
         for data in [person, number, code] {
             pending = draft(data)
-            precondition(call("submit_sms", pending)["status"] as? String == "submitted")
+            precondition(call("submit_sms", pending)["status"] as? String == "sent")
             precondition(call("submit_sms", pending)["error"] as? String == "draft_unavailable")
         }
         precondition(attempts == 3)
