@@ -944,6 +944,8 @@ const phoneOperations = [
 ]
 const generalCatalog = await rpc('tools/list', {}, '', generalSMS, installed)
 assert.deepEqual(generalCatalog.tools.slice(0, 8), catalog.tools)
+assert.deepEqual((await rpc('tools/list', {}, '', { ...generalSMS, BRIDGE_SMS_SHORT_CODE: 'off' }, installed)).tools, generalCatalog.tools)
+assert.deepEqual((await rpc('tools/list', {}, '', { ...sending, BRIDGE_SMS_SHORT_CODE: 'off' }, installed)).tools, catalog.tools)
 assert.deepEqual(generalCatalog.tools.slice(8).map((t) => t.name), Object.values(smsNames))
 for (const t of generalCatalog.tools.slice(8)) {
   const submits = t.name === 'send_sms'

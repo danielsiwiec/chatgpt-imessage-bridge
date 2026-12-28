@@ -344,7 +344,8 @@ function sendingEnabled(env) {
 
 function sendPolicy(env) {
   const allowSend = sendingEnabled(env)
-  const code = env.BRIDGE_SMS_SHORT_CODE
+  // Some hosts retain removed bindings. An explicit 'off' clears a legacy pin.
+  const code = env.BRIDGE_SMS_SHORT_CODE === 'off' ? undefined : env.BRIDGE_SMS_SHORT_CODE
   // Never widen an existing one-code installation or accept conflicting settings.
   let sms = null
   if (allowSend && env.BRIDGE_ALLOW_SMS === '1' && code === undefined) sms = generalSMS

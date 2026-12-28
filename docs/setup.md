@@ -104,7 +104,7 @@ Choose one mode. Follow the reply installation steps above, using the flags belo
 | One five-digit short code only | `--allow-send --sms-short-code CODE` | `BRIDGE_SMS_SHORT_CODE` set to the same five ASCII digits as a string, including any leading zeros |
 | Send iMessages only | `--allow-send` | Both SMS settings unset |
 
-To upgrade from one code to general SMS, update both the app and relay source, reinstall with `--allow-send --allow-sms` and replace `BRIDGE_SMS_SHORT_CODE` with `BRIDGE_ALLOW_SMS=1`. Combining modes disables SMS. Each side checks the destination independently. Never edit the signed bundle in place.
+To upgrade from one code to general SMS, update both the app and relay source, reinstall with `--allow-send --allow-sms` and replace `BRIDGE_SMS_SHORT_CODE` with `BRIDGE_ALLOW_SMS=1`. If the host retains a removed binding, set `BRIDGE_SMS_SHORT_CODE` to the literal string `off` to clear the old restriction. This setting alone never enables SMS. Combining active modes disables SMS. Each side checks the destination independently. Never edit the signed bundle in place.
 
 In a fresh chat, ask ChatGPT to [prepare an SMS](tools.md#reviewing-an-sms) and leave it unsent. For example, “Draft an SMS to Alex saying I’ll be there at six. Leave it unsent.” For a restricted installation, supply the configured code instead. Verify the message type, destination and complete text. A draft cannot verify carrier delivery.
 
