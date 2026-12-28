@@ -2,6 +2,8 @@
 
 import argparse
 import base64
+from contextlib import redirect_stderr
+from io import StringIO
 import subprocess
 import json
 from pathlib import Path
@@ -27,6 +29,42 @@ class SetupTests(unittest.TestCase):
                     self.site + "?q=1", self.site + "\n"):
             with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
                 manage.origin(bad)
+
+    def test_sms_requires_explicit_sending_and_one_code(self):
+        install = ["install", self.site]
+        code = ["--sms-short-code", "00000"]
+        self.assertIsNone(manage.parse_args(install).sms_short_code)
+        self.assertIsNone(manage.parse_args(install + ["--allow-send"]).sms_short_code)
+        args = manage.parse_args(install + ["--allow-send"] + code)
+        self.assertTrue(args.allow_send)
+        self.assertEqual(args.sms_short_code, "00000")
+        for flags in (code, ["--allow-send"] + code * 2, ["--allow"] + code):
+            with self.subTest(flags=flags), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                manage.parse_args(install + flags)
+
+    def test_sms_short_code_is_five_ascii_digits(self):
+        for bad in (None, 0, "", "0000", "000000", "+00000", " 00000", "00000\n",
+                    "00 00", "0000X", "０0000", "٠٠٠٠٠", "00000,00000"):
+            with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
+                manage.parse_sms_short_code(bad)
+
+    def test_sms_setting_in_signed_resources_only_when_selected(self):
+        for flags in ([], ["--allow-send"], ["--allow-send", "--sms-short-code", "00000"]):
+            args = manage.parse_args(["install", self.site] + flags)
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(manage.subprocess, "run"):
+                app = manage.build(Path(directory), UUID(int=0), 0, args.origin,
+                                   args.allow_send, args.sms_short_code)
+                resources = app / "Contents/Resources"
+                self.assertEqual((resources / "allow-send").read_text().strip(),
+                                 "1" if args.allow_send else "0")
+                setting = resources / "sms-short-code"
+                if "--sms-short-code" in flags:
+                    self.assertEqual(setting.read_bytes(), b"00000\n")
+                else:
+                    self.assertFalse(setting.exists())
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(SystemExit):
+            manage.build(Path(directory), UUID(int=0), 0, self.site, False, "00000")
 
     def test_device_record(self):
         first, second = manage.make_device(), manage.make_device()

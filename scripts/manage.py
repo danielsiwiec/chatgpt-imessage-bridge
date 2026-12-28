@@ -43,6 +43,12 @@ def origin(value):
     return value
 
 
+def parse_sms_short_code(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{5}", value):
+        raise argparse.ArgumentTypeError("Expected exactly five ASCII digits for the SMS short code.")
+    return value
+
+
 def verify(app):
     check(app.is_dir() and not app.is_symlink() and app.stat().st_uid == os.getuid(),
           "Install the bridge in this account first.")
@@ -52,7 +58,14 @@ def verify(app):
           "The installed app does not match this project.")
 
 
-def build(folder, host, uid, site, sending):
+def build(folder, host, uid, site, sending, sms_short_code=None):
+    settings = {
+        "host-uuid": str(host), "host-uid": str(uid), "relay-origin": site,
+        "python-path": sys.executable, "allow-send": "1" if sending else "0",
+    }
+    if sms_short_code is not None:
+        check(sending, "--sms-short-code requires --allow-send.")
+        settings["sms-short-code"] = parse_sms_short_code(sms_short_code)
     app = folder / BUNDLE
     contents = app / "Contents"
     resources = contents / "Resources"
@@ -61,10 +74,7 @@ def build(folder, host, uid, site, sending):
     shutil.copyfile(SOURCE / "Info.plist", contents / "Info.plist")
     for file in (SOURCE / "reader").glob("*.py"):
         shutil.copyfile(file, resources / file.name)
-    for name, value in {
-        "host-uuid": str(host), "host-uid": str(uid), "relay-origin": site,
-        "python-path": sys.executable, "allow-send": "1" if sending else "0",
-    }.items():
+    for name, value in settings.items():
         (resources / name).write_text(value + "\n", encoding="utf-8")
     subprocess.run([
         "/usr/bin/xcrun", "--sdk", "macosx", "swiftc", "-parse-as-library", "-O",
@@ -77,14 +87,14 @@ def build(folder, host, uid, site, sending):
     return app
 
 
-def install(site, sending):
+def install(site, sending, sms_short_code=None):
     check(not os.path.lexists(APP), "An app already exists here. See the upgrade steps before replacing it.")
     check(not os.path.lexists(AGENT) and not loaded(), "Stop the existing login job first.")
     data = subprocess.check_output(["/usr/sbin/system_profiler", "SPHardwareDataType", "-xml"], timeout=15)
     host = uuid.UUID(plistlib.loads(data)[0]["_items"][0]["platform_UUID"])
     APP.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=APP.parent) as folder:
-        app = build(Path(folder), host, os.getuid(), site, sending)
+        app = build(Path(folder), host, os.getuid(), site, sending, sms_short_code)
         app.rename(APP)
     print("Installed in ~/Applications. Enable Full Disk Access for the app, then run scripts/bridge permissions.")
 
@@ -96,6 +106,7 @@ def test_build():
         resources = app / "Contents/Resources"
         check((resources / "reader.py").is_file() and (resources / "allow-send").read_text().strip() == "0",
               "Missing reader or unexpected send setting.")
+        check(not (resources / "sms-short-code").exists(), "Unexpected SMS setting.")
     print("Disposable signed app verified.")
 
 
@@ -168,12 +179,14 @@ def stop():
     print("Login job removed.")
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="action", required=True)
-    setup = subs.add_parser("install", help="build for the current Mac and account")
+    setup = subs.add_parser("install", allow_abbrev=False, help="build for the current Mac and account")
     setup.add_argument("origin", type=origin)
     setup.add_argument("--allow-send", action="store_true", help="enable optional Messages automation")
+    setup.add_argument("--sms-short-code", action="append", type=parse_sms_short_code, metavar="CODE",
+                       help="allow SMS to one five-digit short code only (requires --allow-send)")
     subs.add_parser("enroll", help="provision Keychain").add_argument("--stdin", action="store_true")
     for name, help_text in [
         ("generate-device", "write a fresh BRIDGE_DEVICE record to a private pipe"),
@@ -183,7 +196,18 @@ def main():
         ("test-build", "sign and verify a disposable app without running it"),
     ]:
         subs.add_parser(name, help=help_text)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.action == "install" and args.sms_short_code is not None:
+        if not args.allow_send:
+            setup.error("--sms-short-code requires --allow-send")
+        if len(args.sms_short_code) != 1:
+            setup.error("configure only one SMS short code")
+        args.sms_short_code = args.sms_short_code[0]
+    return args
+
+
+def main():
+    args = parse_args()
     os.umask(0o077)
     check(sys.version_info >= (3, 11), "Use Python 3.11 or later.")
     if args.action == "generate-device":
@@ -198,7 +222,7 @@ def main():
     check(os.getuid() == os.geteuid() == os.stat("/dev/console").st_uid and os.getuid() != 0,
           "Use the active desktop account without sudo.")
     if args.action == "install":
-        install(args.origin, args.allow_send)
+        install(args.origin, args.allow_send, args.sms_short_code)
         return
     if args.action == "stop":
         stop()

@@ -91,6 +91,16 @@ Read [the review rules](tools.md#reviewing-a-reply) first. Open Messages and use
 
 For a safe check, ask ChatGPT to prepare a draft for a known contact and **leave it unsent**. For a unique match, expect the name you gave and the complete message in the confirmation. The tool result still contains the exact address. The draft expires automatically after three minutes. To turn sending off, remove the relay setting, republish, and reinstall locally without `--allow-send`.
 
+## Optional SMS to one short code
+
+SMS stays off when you enable iMessage replies. To add one SMS destination, use an active paired iPhone with Text Message Forwarding enabled for this Mac. Messages must have a verifiable SMS account.
+
+1. Follow the reply installation steps above. Add `--sms-short-code CODE` alongside `--allow-send` on the install command. Replace `CODE` with exactly five ASCII digits, including any leading zeros. The installer signs that destination into the app.
+2. Keep `BRIDGE_ALLOW_SEND` set to `1`. Set the private Site’s `BRIDGE_SMS_SHORT_CODE` to the **same five digits as a string** and republish. Each side checks the destination independently.
+3. Ask ChatGPT to [prepare an SMS](tools.md#reviewing-an-sms) to the configured code and leave it unsent. Verify the message type, every digit and the complete text. A draft cannot verify carrier delivery.
+
+To disable SMS while keeping iMessage replies, remove `BRIDGE_SMS_SHORT_CODE`, republish and reinstall with only `--allow-send`. Changing the code requires updating both sides. Never edit the signed bundle in place.
+
 ## Upgrade, revoke or remove
 
 | Task | Steps |

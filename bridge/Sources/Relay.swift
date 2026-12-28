@@ -138,6 +138,14 @@ struct Enrollment {
     }
 
     static func validInbox(_ op: String, _ args: Object) -> Bool {
+        if op == "sms_draft" || op == "submit_sms" {
+            guard let code = args["short_code"] as? String, DraftBook.allowedSMS(code),
+                let text = args["text"] as? String, DraftBook.validText(text)
+            else { return false }
+            if op == "sms_draft" { return args.count == 2 }
+            guard args.count == 3, let id = args["draft_id"] as? String else { return false }
+            return UUID(uuidString: id)?.uuidString.lowercased() == id
+        }
         if op == "draft" || op == "submit_draft" {
             guard let text = args["text"] as? String, DraftBook.validText(text) else { return false }
             if op == "draft" {
@@ -306,7 +314,7 @@ struct Enrollment {
         var result: Object = ["ticket": ticket, "deadline": deadline]
         do {
             let reply: Object
-            if op == "draft" || op == "submit_draft" {
+            if ["draft", "submit_draft", "sms_draft", "submit_sms"].contains(op) {
                 reply = drafts?.execute(op, args, deadline: deadline) ?? ["error": "scope_disabled"]
             } else if op == "status" {
                 reply = try read(op, args)

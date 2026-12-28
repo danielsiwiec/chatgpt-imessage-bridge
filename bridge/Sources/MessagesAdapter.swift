@@ -88,6 +88,41 @@ enum MessagesAdapter {
         }
     }
 
+    /// Resolve only the allowlisted code on a live SMS account. Keep its ID
+    /// on the device so submission can verify the exact same route.
+    static func smsAccount(code: String) throws -> String {
+        guard DraftBook.allowedSMS(code) else { throw Failure.unavailable }
+        let reply = try invoke(
+            "bridgesms",
+            [
+                Descriptor(string: code), Descriptor(string: ""), Descriptor(string: ""),
+                Descriptor(boolean: false), Descriptor(date: Date()),
+            ], from: smsSource)
+        guard reply.descriptorType == typeAEList, reply.numberOfItems == 2,
+            reply.atIndex(1)?.stringValue == "ready",
+            let account = reply.atIndex(2)?.stringValue, validAccount(account)
+        else { throw Failure.unavailable }
+        return account
+    }
+
+    static func submitSMS(code: String, account: String, text: String, deadline: Int64) throws -> Bool {
+        guard DraftBook.allowedSMS(code), validAccount(account), DraftBook.validText(text),
+            deadline > Int64(Date().timeIntervalSince1970 * 1000)
+        else { return false }
+        let cutoff = Date(timeIntervalSince1970: TimeInterval(deadline / 1000))
+        let reply = try invoke(
+            "bridgesms",
+            [
+                Descriptor(string: code), Descriptor(string: account), Descriptor(string: text),
+                Descriptor(boolean: true), Descriptor(date: cutoff),
+            ], from: smsSource)
+        switch reply.stringValue {
+        case "blocked": return false
+        case "submitted": return true
+        default: throw Failure.uncertain
+        }
+    }
+
     private static func validAccount(_ id: String) -> Bool {
         (1...254).contains(id.utf8.count) && id.utf8.allSatisfy { (33...126).contains($0) }
     }
@@ -110,8 +145,10 @@ enum MessagesAdapter {
         return list
     }
 
-    private static func invoke(_ handler: String, _ args: [Descriptor]) throws -> Descriptor {
-        guard Thread.isMainThread, let script = NSAppleScript(source: source),
+    private static func invoke(
+        _ handler: String, _ args: [Descriptor], from scriptSource: String = source
+    ) throws -> Descriptor {
+        guard Thread.isMainThread, let script = NSAppleScript(source: scriptSource),
             script.compileAndReturnError(nil)
         else { throw Failure.unavailable }
         let event = Descriptor(
@@ -128,6 +165,56 @@ enum MessagesAdapter {
         guard errorInfo == nil, let result else { throw Failure.uncertain }
         return result
     }
+
+    // Compile SMS separately. An unavailable SMS dictionary or route must
+    // neither disable iMessage nor cause a fallback to a different service.
+    private static let smsSource = """
+        on samevalue(aValue, bValue)
+            if (class of aValue) is not text or (class of bValue) is not text then return false
+            return (id of aValue) is (id of bValue)
+        end samevalue
+
+        on bridgesms(targetCode, pinnedID, outgoingText, submitNow, expiresOn)
+            try
+                with timeout of 3 seconds
+                    tell application id "com.apple.MobileSMS"
+                        set foundCount to 0
+                        repeat with candidateRef in (get every account whose service type is SMS)
+                            set candidateAccount to contents of candidateRef
+                            if (enabled of candidateAccount) is true and (connection status of candidateAccount) is connected then
+                                set foundCount to foundCount + 1
+                                set chosenAccount to candidateAccount
+                            end if
+                        end repeat
+                        if foundCount is not 1 then return "blocked"
+                        set activeID to get id of chosenAccount
+                        if submitNow then
+                            if not my samevalue(activeID, pinnedID) then return "blocked"
+                        end if
+                        set exactTarget to participant targetCode of chosenAccount
+                        set routeAccount to get account of exactTarget
+                        if (service type of routeAccount) is not SMS then return "blocked"
+                        if (enabled of routeAccount) is not true then return "blocked"
+                        if (connection status of routeAccount) is not connected then return "blocked"
+                        set routeID to get id of routeAccount
+                        if not my samevalue(routeID, activeID) then return "blocked"
+                        set observedHandle to get handle of exactTarget
+                        if not my samevalue(observedHandle, targetCode) then return "blocked"
+                    end tell
+                    if not submitNow then return {"ready", activeID}
+                    if (current date) is greater than or equal to expiresOn then return "blocked"
+                end timeout
+            on error
+                return "blocked"
+            end try
+
+            -- Once the send starts, an error has an uncertain outcome.
+            with timeout of 3 seconds
+                tell application id "com.apple.MobileSMS" to send outgoingText to exactTarget
+            end timeout
+            return "submitted"
+        end bridgesms
+        """
 
     // All inputs arrive as typed Apple event parameters. No interpolation,
     // subprocess arguments, clipboard, UI scripting, transport fallback or retry.

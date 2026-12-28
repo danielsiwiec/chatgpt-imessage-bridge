@@ -34,6 +34,16 @@ Both tools below are available only when the relay exposes sending. The Mac must
 
 For a successful single-recipient lookup by `contact`, the relay returns the submitted name as `confirmation_name`. The field is for display and speech only. It is absent for drafts prepared by address or chat ID. The tool result still includes every full address in `recipients`. Keep those addresses unchanged for sending.
 
+## Reviewing an SMS
+
+These separate tools require [SMS setup](setup.md#optional-sms-to-one-short-code) on both sides. They support one configured destination. There is no SMS inbox, contact lookup, group send or automatic switch from iMessage.
+
+1. Call `prepare_sms` with the user’s exact `short_code` as a five-digit string and `text` as the full message. Ask for the code if missing. Never infer it from message content.
+2. Say **SMS**, read all five digits in order including leading zeros, and read the exact body verbatim. Wait for an explicit yes. Skip the review and extra yes only if the user explicitly waives review for this message.
+3. Call `send_sms` once with the returned `draft_id`, identical `short_code` and unchanged `text`. Any change requires a fresh draft and review. Never retry a send.
+
+## Send outcomes
+
 The conversational review is an instruction to ChatGPT. The bridge has no transcript or audio playback evidence. Keep any available platform action confirmations enabled. Use read-only mode if a programmatic approval gate is required.
 
 | Outcome | Meaning |

@@ -21,6 +21,8 @@ The reader masks sender handles and suppresses some common code and credential p
 
 Both the relay and Mac must opt in. Messages automation uses a fixed script with arguments and checks that the account, route, recipients and draft still match. This limits changes and repeat attempts. It cannot prove that ChatGPT showed the draft to a person. Leave the feature disabled if you require independent human authorization.
 
+SMS requires the same five-digit short code in the signed Mac app and the relay. The code is visible in the install arguments, app resources and draft. Use only a destination you trust. The bridge requires a verified SMS account in Messages and an active paired iPhone with forwarding. It does not read SMS or send SMS to contacts or groups. Review the SMS label, every digit and the exact text before confirming. Never retry an uncertain send.
+
 ## Responding to an exposure
 
 1. Run `./scripts/bridge stop` on the Mac and disable access to the private Site.

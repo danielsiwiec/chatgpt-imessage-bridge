@@ -139,6 +139,11 @@ private func lookupRoute(_ selector: Object) throws -> DraftBook.Route {
     guard sendingEnabled, ownerActive(), MessagesAdapter.readyForDraft() else {
         throw DraftBook.Failure.unavailable
     }
+    if let code = selector["short_code"] as? String {
+        guard selector.count == 1, DraftBook.allowedSMS(code) else { throw DraftBook.Failure.invalid }
+        let account = try DispatchQueue.main.sync { try MessagesAdapter.smsAccount(code: code) }
+        return DraftBook.Route(participants: [code], guid: "", account: account, smsCode: code)
+    }
     let value = try readLocal("send_route", selector)
     switch value["error"] as? String {
     case "ambiguous_recipient": throw DraftBook.Failure.ambiguous
@@ -158,6 +163,9 @@ private func attemptMessage(_ route: DraftBook.Route, _ text: String, _ deadline
     }
     return try DispatchQueue.main.sync {
         guard ownerActive() else { return false }
+        if let code = route.smsCode {
+            return try MessagesAdapter.submitSMS(code: code, account: route.account, text: text, deadline: deadline)
+        }
         return try MessagesAdapter.submit(
             participants: route.participants, guid: route.guid,
             account: route.account, text: text, deadline: deadline)

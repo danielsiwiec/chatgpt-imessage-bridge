@@ -125,6 +125,7 @@ function assertPrivate() {
     device,
     registration.key,
     'Fixture text',
+    '"short_code"',
     'Fixture query',
     'Fixture person',
     'fixture@example.invalid',
@@ -348,12 +349,13 @@ const publicNames = {
   draft: 'prepare_imessage',
   submit_draft: 'send_imessage',
 }
+const smsNames = { sms_draft: 'prepare_sms', submit_sms: 'send_sms' }
 // The fixtures describe the expected private job. Both views use the same
 // public tool and the view selector must never travel to the reader.
-const callInbox = (op, args, viewer = owner) =>
+const callInbox = (op, args, viewer = owner, settings = sending) =>
   op === 'conversations'
-    ? call('recent_messages', { view: 'conversations', ...args }, viewer, sending)
-    : call(publicNames[op], args, viewer, sending)
+    ? call('recent_messages', { view: 'conversations', ...args }, viewer, settings)
+    : call(publicNames[op] ?? smsNames[op], args, viewer, settings)
 const catalog = await rpc('tools/list', {}, '', sending, installed)
 assert.deepEqual(catalog.tools.map((t) => t.name).sort(), Object.values(publicNames).sort())
 for (const op of Object.keys(publicNames))
@@ -562,7 +564,7 @@ for (const [op, args] of [
   error(await callInbox(op, args), 'invalid_or_disabled_operation')
 await check(poll(inboxPollPacket(), owner, sending), 403)
 assert.equal(mailbox(), undefined)
-console.log('PASS six inbox tools, two optional send tools, one recent_messages with two views')
+console.log('PASS six inbox tools, optional iMessage drafts and sends, one recent_messages with two views')
 
 // Count jobs, not transport polls. A single inbox request must never enqueue
 // a separate status preflight or a second lookup to widen a result window.
@@ -571,7 +573,7 @@ sql.exec(`CREATE TEMP TABLE job_count(n INTEGER);
   CREATE TEMP TRIGGER count_job AFTER INSERT ON bridge_mailbox
   BEGIN UPDATE job_count SET n=n+1; END;`)
 const jobCount = () => sql.prepare('SELECT n FROM job_count').get().n
-async function inboxResponse(op, args, fields) {
+async function inboxResponse(op, args, fields, settings = sending) {
   const before = jobCount()
   const base = isScoped(op, args) ? scopedDefaults : defaults[op]
   const expected = base ? { ...base, ...args } : args
@@ -584,7 +586,7 @@ async function inboxResponse(op, args, fields) {
     const job = open('job', row.packet, key)
     assert.deepEqual(job, { ...who, op, args: expected, ticket: row.ticket, deadline: row.deadline })
     const proof = inboxPollPacket()
-    const res = await poll(proof, undefined, sending)
+    const res = await poll(proof, undefined, settings)
     assert.equal(res.status, 200)
     assert.deepEqual(open('assignment', await res.text(), key), {
       ...who,
@@ -592,12 +594,12 @@ async function inboxResponse(op, args, fields) {
       packet: row.packet,
     })
     assert.equal(mailbox().state, 'claimed')
-    await check(poll(proof, undefined, sending), 409)
+    await check(poll(proof, undefined, settings), 409)
     const packet = seal('result', { ...who, ticket: job.ticket, deadline: job.deadline, ...fields }, key)
-    await check(request('/bridge/result', packet, undefined, sending), 204)
+    await check(request('/bridge/result', packet, undefined, settings), 204)
     assertPrivate()
   }
-  const res = await callInbox(op, args)
+  const res = await callInbox(op, args, owner, settings)
   assert.equal(jobCount() - before, 1, op + ' must enqueue exactly one job')
   assert.equal(mailbox(), undefined)
   return res
@@ -758,6 +760,158 @@ for (const data of [
 console.log(
   'PASS exact drafts, owner checks, strict recipient groups, no approval flags, no duplicate timeout attempts',
 )
+
+// Only the fictional configured code is routable. Tool discovery must not reveal it.
+const code = '55501'
+const smsSettings = { ...sending, BRIDGE_SMS_SHORT_CODE: code }
+const smsProposal = { short_code: code, text: exampleText }
+const smsSubmission = { ...smsProposal, draft_id: randomUUID() }
+const smsPrepared = { ...smsSubmission, expires_at: time + 180000 }
+const smsOperations = [
+  ['sms_draft', smsProposal],
+  ['submit_sms', smsSubmission],
+]
+const smsCatalog = await rpc('tools/list', {}, '', smsSettings, installed)
+assert.deepEqual(smsCatalog.tools.slice(0, 8), catalog.tools)
+assert.deepEqual(
+  smsCatalog.tools.slice(8).map((t) => t.name),
+  Object.values(smsNames),
+)
+assert.ok(!JSON.stringify(smsCatalog).includes(code))
+for (const t of smsCatalog.tools.slice(8)) {
+  const submits = t.name === 'send_sms'
+  const expected = Object.keys(submits ? smsSubmission : smsProposal).sort()
+  assert.deepEqual(Object.keys(t.inputSchema.properties).sort(), expected)
+  assert.deepEqual([...t.inputSchema.required].sort(), expected)
+  assert.equal(t.inputSchema.additionalProperties, false)
+  assert.equal(t.inputSchema.properties.short_code.type, 'string')
+  assert.equal(t.inputSchema.properties.short_code.pattern, '^[0-9]{5}$')
+  assert.deepEqual(
+    t.annotations,
+    catalog.tools.find((tool) => tool.name === (submits ? 'send_imessage' : 'prepare_imessage')).annotations,
+  )
+  for (const phrase of [
+    'say SMS',
+    'all five digits',
+    'entire exact text verbatim',
+    'explicit yes',
+    'THIS SMS without review',
+    'Never retry',
+  ])
+    assert.ok(t.description.includes(phrase))
+}
+const beforeSMS = jobCount()
+const malformedCodes = [
+  undefined,
+  null,
+  false,
+  Number(code),
+  [code],
+  {},
+  '',
+  '5550',
+  '555010',
+  '0555A',
+  '５５５０１',
+  ' ' + code,
+  code + '\n',
+  '+' + code,
+  code + ',55502',
+]
+for (const value of malformedCodes) {
+  const config = { ...sending, BRIDGE_SMS_SHORT_CODE: value }
+  assert.deepEqual(await rpc('tools/list', {}, '', config), catalog)
+  for (const [op, args] of smsOperations)
+    error(await callInbox(op, args, owner, config), 'invalid_or_disabled_operation')
+}
+for (const value of [undefined, 1, '0', 'true']) {
+  const config = { ...smsSettings, BRIDGE_ALLOW_SEND: value }
+  assert.deepEqual((await rpc('tools/list', {}, '', config)).tools, catalog.tools.slice(0, 6))
+  for (const [op, args] of smsOperations)
+    error(await callInbox(op, args, owner, config), 'invalid_or_disabled_operation')
+}
+for (const [op, args] of smsOperations) {
+  error(await call(op, args, owner, smsSettings), 'invalid_or_disabled_operation')
+  for (const viewer of ['', 'another-viewer'])
+    error(await callInbox(op, args, viewer, smsSettings), 'owner_required')
+  for (const invalid of [
+    {},
+    proposal,
+    submission,
+    ...[...malformedCodes, '55502'].map((short_code) => ({ ...args, short_code })),
+    ...[
+      'contact',
+      'recipient',
+      'recipients',
+      'chat_id',
+      'label',
+      'confirmation_name',
+      'skip_review',
+      'approved',
+    ].map((field) => ({ ...args, [field]: true })),
+    ...['', ' ', '\u200d', 'a\u202eb', 'x'.repeat(1501)].map((text) => ({ ...args, text })),
+  ])
+    error(await callInbox(op, invalid, owner, smsSettings), 'invalid_or_disabled_operation')
+}
+for (const [op, args] of [
+  ['sms_draft', smsSubmission],
+  ['submit_sms', smsProposal],
+  ['submit_sms', { ...smsSubmission, draft_id: 'bad' }],
+  ['draft', smsProposal],
+  ['draft', { text: exampleText, recipient: code }],
+  ['submit_draft', smsSubmission],
+  ['submit_draft', { ...submission, recipients: [code] }],
+  ['submit_draft', { ...submission, recipients: [exampleRecipient, code] }],
+])
+  error(await callInbox(op, args, owner, smsSettings), 'invalid_or_disabled_operation')
+assert.equal(jobCount(), beforeSMS)
+
+const smsDraft = (fields) => inboxResponse('sms_draft', smsProposal, fields, smsSettings)
+const smsSubmit = (fields) => inboxResponse('submit_sms', smsSubmission, fields, smsSettings)
+assert.deepEqual(success(await smsDraft({ data: smsPrepared })), { source: 'SMS', data: smsPrepared })
+for (const data of [
+  prepared,
+  { ...smsPrepared, short_code: '55502' },
+  { ...smsPrepared, short_code: Number(code) },
+  { ...smsPrepared, text: 'changed' },
+  { ...smsPrepared, draft_id: 'invalid' },
+  { ...smsPrepared, expires_at: null },
+  { ...smsPrepared, recipients: [code] },
+  { ...smsPrepared, confirmation_name: 'Fixture person' },
+])
+  error(await smsDraft({ data }), 'messages_unavailable')
+for (const data of [smsPrepared, { ...prepared, recipients: [exampleRecipient, code] }])
+  error(
+    await inboxResponse('draft', { chat_id: 7, text: exampleText }, { data }, smsSettings),
+    'messages_unavailable',
+  )
+for (const errorCode of [
+  'scope_disabled',
+  'invalid_arguments',
+  'sms_route_unavailable',
+  'draft_unavailable',
+]) {
+  error(await smsDraft({ error: errorCode }), errorCode)
+  error(await smsSubmit({ error: errorCode }), errorCode)
+}
+error(await smsDraft({ error: 'messages_automation_unavailable' }), 'messages_automation_unavailable')
+error(
+  await inboxResponse('draft', proposal, { error: 'sms_route_unavailable' }, smsSettings),
+  'messages_unavailable',
+)
+for (const status of ['submitted', 'blocked', 'uncertain'])
+  assert.deepEqual(success(await smsSubmit({ data: { status } })), { source: 'SMS', data: { status } })
+error(await smsSubmit({ data: { status: 'delivered' } }), uncertain)
+error(await smsSubmit({ data: { status: 'submitted', short_code: code } }), uncertain)
+error(await smsSubmit({ error: 'private_error' }), uncertain)
+const beforeSMSTimeout = jobCount()
+error(await callInbox('submit_sms', smsSubmission, owner, smsSettings), uncertain)
+assert.equal(jobCount(), beforeSMSTimeout + 1)
+assert.equal(mailbox(), undefined)
+console.log(
+  'PASS opt-in SMS, one exact short code, separate routes, exact readback instructions and no retries',
+)
+
 for (const [op, args, data] of [
   ...inboxCases,
   ['recent', undefined, { messages: [{ ...incomingRow, unread: false }], truncated: false }],
@@ -1077,15 +1231,29 @@ const queueInbox = (op = 'recent', args = defaults.recent) => {
 }
 const clearQueue = () => sql.exec('DELETE FROM bridge_mailbox')
 // A pending write from an earlier configuration can never be claimed after opt-out.
-for (const [op, args] of [
-  ['draft', proposal],
-  ['submit_draft', submission],
-]) {
+for (const [op, args] of [['draft', proposal], ['submit_draft', submission], ...smsOperations]) {
   time++
   queueInbox(op, args)
   await check(poll(inboxPollPacket()), 403)
   assert.equal(mailbox().state, 'queued')
   clearQueue()
+}
+// Revalidate the code at claim time, including rotation and queued invalid jobs.
+for (const [op, args] of smsOperations) {
+  for (const [config, queuedArgs] of [
+    [sending, args],
+    [{ ...smsSettings, BRIDGE_ALLOW_SEND: '0' }, args],
+    [{ ...smsSettings, BRIDGE_SMS_SHORT_CODE: '55502' }, args],
+    [smsSettings, { ...args, short_code: '55502' }],
+    [smsSettings, { ...args, chat_id: 7 }],
+    [smsSettings, { ...args, recipients: [code] }],
+  ]) {
+    time++
+    queueInbox(op, queuedArgs)
+    await check(poll(inboxPollPacket(), undefined, config), 403)
+    assert.equal(mailbox().state, 'queued')
+    clearQueue()
+  }
 }
 time++
 let queued

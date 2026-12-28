@@ -14,6 +14,7 @@ final class DraftBook {
         let guid: String
         let account: String
         var source: Source?
+        var smsCode: String?
 
         static func snapshot(
             _ value: Object, for target: Object,
@@ -107,8 +108,25 @@ final class DraftBook {
             else { throw Failure.invalid }
         }
     }
+    // Enrollment pins one literal short code. Never normalize codes as phone numbers.
+    static func allowedSMS(_ code: String) -> Bool {
+        guard code.utf8.count == 5, code.utf8.allSatisfy({ (48...57).contains($0) }),
+            let file = Bundle.main.resourceURL?.appendingPathComponent("sms-short-code"),
+            let pin = try? Data(contentsOf: file)
+        else { return false }
+        return pin == Data(code.utf8) || pin == Data((code + "\n").utf8)
+    }
+
     private func verified(_ target: Object) throws -> Route {
         let r = try lookup(target)
+        if let code = target["short_code"] as? String {
+            guard target.count == 1, Self.allowedSMS(code), r.smsCode == code, r.participants == [code],
+                r.guid.isEmpty, r.source == nil, (1...254).contains(r.account.utf8.count),
+                r.account.utf8.allSatisfy({ (33...126).contains($0) })
+            else { throw Failure.invalid }
+            return r
+        }
+        guard r.smsCode == nil else { throw Failure.invalid }
         try Self.validateTarget(target, r.participants, r.guid, r.source)
         guard r.account.range(of: #"\A[A-Za-z0-9._@+-]{1,254}\z"#, options: .regularExpression) != nil
         else { throw Failure.invalid }
@@ -119,7 +137,7 @@ final class DraftBook {
         let invalid = ["error": "invalid_arguments"]
         let expired = ["error": "draft_unavailable"]
         guard Enrollment.validInbox(op, args), now() < deadline else { return invalid }
-        if op == "draft" {
+        if op == "draft" || op == "sms_draft" {
             drafts.removeAll()  // A new preparation retires the previous draft, even on failure.
             var target = args
             guard let body = target.removeValue(forKey: "text") as? String else { return invalid }
@@ -129,21 +147,29 @@ final class DraftBook {
                 let id = fresh()
                 let expiry = now() + 180000
                 drafts[id] = Draft(destination: target, text: body, route: route, expires: expiry)
+                if let code = route.smsCode {
+                    return ["draft_id": id, "expires_at": expiry, "short_code": code, "text": body]
+                }
                 return ["draft_id": id, "expires_at": expiry, "recipients": route.participants, "text": body]
             } catch Failure.ambiguous { return ["error": "ambiguous_recipient"] } catch Failure.missing {
                 return ["error": "recipient_not_found"]
             } catch Failure.unavailable { return ["error": "messages_automation_unavailable"] } catch {
-                return ["error": "unverified_route"]
+                return ["error": op == "sms_draft" ? "sms_route_unavailable" : "unverified_route"]
             }
         }
         // Consume before revalidation. ChatGPT controls the dialogue. The
         // device can verify exact text and participants, not voice playback.
-        guard op == "submit_draft", let id = args["draft_id"] as? String,
+        guard op == "submit_draft" || op == "submit_sms", let id = args["draft_id"] as? String,
             let d = drafts.removeValue(forKey: id)
         else { return expired }
-        guard let text = args["text"] as? String, d.text.utf8.elementsEqual(text.utf8),
-            let recipients = args["recipients"] as? [String], recipients == d.route.participants
+        guard let text = args["text"] as? String, d.text.utf8.elementsEqual(text.utf8)
         else { return ["status": "blocked"] }
+        if let code = d.route.smsCode {
+            guard op == "submit_sms", args["short_code"] as? String == code else { return ["status": "blocked"] }
+        } else {
+            guard op == "submit_draft", args["recipients"] as? [String] == d.route.participants
+            else { return ["status": "blocked"] }
+        }
         let end = min(d.expires, deadline)
         guard let live = try? verified(d.destination), live == d.route, now() + 500 < end
         else { return ["status": "blocked"] }
