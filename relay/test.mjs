@@ -366,6 +366,15 @@ for (const t of catalog.tools) {
       assert.match(t.description, /No separate directory search/)
       assert.match(t.inputSchema.properties.contact.description, /existing one-to-one/)
     }
+    assert.match(t.description, /In chat or voice/)
+    assert.match(t.description, /confirmation_name alone/)
+    assert.match(t.description, /every group member/)
+    assert.match(
+      t.description,
+      /Never show or speak an address unless no name is available or disambiguation requires it/,
+    )
+    assert.match(t.description, /shortest distinguishing suffix/)
+    assert.equal(Object.hasOwn(t.inputSchema.properties, 'confirmation_name'), false)
     assert.match(t.description, /entire exact text verbatim/)
     assert.match(t.description, /explicit yes/)
     assert.match(t.description, /without review/)
@@ -643,6 +652,11 @@ const noNewJobs = jobCount()
 for (const args of [
   {},
   { ...proposal, approved: true },
+  { ...proposal, confirmation_name: 'Someone else' },
+  { ...proposal, contact: 'Fixture\nPerson' },
+  { ...proposal, contact: 'Fixture\u202ePerson' },
+  { ...proposal, contact: exampleRecipient },
+  { ...proposal, contact: 'address@example.invalid' },
   { ...proposal, chat_id: 5 },
   { ...proposal, recipient: exampleRecipient },
   { text: exampleText },
@@ -657,6 +671,7 @@ for (const args of [
 for (const args of [
   {},
   { ...submission, confirmed: true },
+  { ...submission, confirmation_name: proposal.contact },
   { ...submission, reviewed: true },
   { ...submission, draft_id: 'bad' },
   { ...submission, recipients: [exampleRecipient, exampleRecipient] },
@@ -667,24 +682,37 @@ for (const args of [
 ])
   error(await callInbox('submit_draft', args), 'invalid_or_disabled_operation')
 assert.equal(jobCount(), noNewJobs)
-for (const args of [
-  proposal,
-  { recipient: exampleRecipient, text: exampleText },
-  { chat_id: 7, text: exampleText },
-]) {
-  const data = args.chat_id
-    ? { ...prepared, recipients: [exampleRecipient, 'zoe@example.invalid'] }
-    : prepared
-  assert.deepEqual(success(await inboxResponse('draft', args, { data })).data, data)
+for (const contact of [proposal.contact, '   Fixture Person  ', '李明', 'Jo-Anne D’Angelo']) {
+  const result = await inboxResponse('draft', { contact, text: exampleText }, { data: prepared })
+  const draft = success(result).data
+  assert.deepEqual(draft, { ...prepared, confirmation_name: contact.trim() })
+  const { draft_id, recipients, text } = draft
+  assert.deepEqual({ draft_id, recipients, text }, submission)
 }
+// An address, chat ID or group does not establish a verified contact name.
+const email = 'zoe@example.invalid'
+for (const [target, recipients] of [
+  [{ recipient: exampleRecipient }, [exampleRecipient]],
+  [{ recipient: email }, [email]],
+  [{ chat_id: 7 }, [exampleRecipient]],
+  [{ chat_id: 8 }, [exampleRecipient, email]],
+]) {
+  const data = { ...prepared, recipients }
+  const draft = success(await inboxResponse('draft', { ...target, text: exampleText }, { data })).data
+  assert.deepEqual(draft, data)
+}
+// Reject extra fields from the device, including guessed display labels.
 for (const data of [
   { ...prepared, text: 'other' },
+  { ...prepared, confirmation_name: 'Someone else' },
   { ...prepared, account: 'private' },
   { ...prepared, recipients: ['…1234'] },
   { ...prepared, recipients: [exampleRecipient, 'z@example.invalid'] },
 ])
   error(await inboxResponse('draft', proposal, { data }), 'messages_unavailable')
 error(await inboxResponse('draft', proposal, { error: 'ambiguous_recipient' }), 'ambiguous_recipient')
+error(await inboxResponse('draft', proposal, { error: 'recipient_not_found' }), 'recipient_not_found')
+console.log('PASS names for resolved contacts only, exact recipient routing and intact group membership')
 error(await inboxResponse('draft', proposal, { error: 'scope_disabled' }), 'scope_disabled')
 error(await inboxResponse('submit_draft', submission, { error: 'scope_disabled' }), 'scope_disabled')
 for (const status of ['submitted', 'blocked', 'uncertain'])
@@ -1149,6 +1177,7 @@ if (flag === '--swift') {
   asleep = swiftInbox
   const draft = success(await callInbox('draft', proposal)).data
   assert.equal(draft.text, proposal.text)
+  assert.equal(draft.confirmation_name, proposal.contact)
   assert.deepEqual(draft.recipients, [exampleRecipient])
   assert.ok(draft.expires_at > time)
   console.log('PASS authenticated Swift draft with fixture-only destination')

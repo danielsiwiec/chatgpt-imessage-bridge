@@ -104,7 +104,7 @@ private func fail(_ code: String) -> Never {
         let alert = NSAlert()
         alert.messageText = "Allow Contacts lookup on this Mac?"
         alert.informativeText =
-            "macOS grants access to your address book. ChatGPT can see matching names and masked addresses when you read messages. If sending is enabled, drafts show the full recipient addresses for review."
+            "macOS grants access to your address book. ChatGPT can see matching names and masked addresses when you read messages. If sending is enabled, ChatGPT receives full addresses for routing and uses names for confirmation when available."
         alert.addButton(withTitle: "Continue")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else {

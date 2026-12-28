@@ -13,7 +13,7 @@ Sync iMessage conversations with ChatGPT on demand. Ask for your latest text, ca
 | “Which conversations have been active lately?” | One preview per conversation |
 | “What’s unread?” | Incoming texts that stay unread |
 | “Find the message about the train tickets.” | Matching texts with senders and timestamps |
-| “Draft a reply to Alex saying I’ll be there at six.” | An unsent draft and the exact destination, when sending is enabled |
+| “Draft a reply to Alex saying I’ll be there at six.” | An unsent draft addressed to Alex, when sending is enabled and the name matches one person |
 
 The first three requests each have a one-call path through `recent_messages`. If more than one conversation matches a name, the plugin can ask which one you mean.
 
@@ -30,7 +30,7 @@ flowchart LR
 
 Messages on the Mac supplies the conversation history. The bridge runs at login, makes outbound requests, and fetches a bounded result when you ask. It needs no inbound port or public address on the Mac. The relay keeps a single encrypted request slot. It does not maintain a copy of your inbox.
 
-**Requested content enters ChatGPT.** The relay also processes plaintext while handling a request. The local reader masks addresses and hides some sensitive texts, but it can miss private information. Draft review shows full recipient addresses.
+**Requested content enters ChatGPT.** The relay also processes plaintext while handling a request. The local reader masks addresses and hides some sensitive texts, but it can miss private information. Draft tool results include exact recipient addresses even when ChatGPT confirms a recipient by name alone.
 
 ## Get started
 
@@ -46,7 +46,9 @@ Follow the [installation guide](docs/setup.md) to publish your own private relay
 
 ## Sending is optional
 
-New installs start **read-only**. Enabling replies requires a separate opt-in on the Mac and in the relay. ChatGPT is instructed to read back every recipient and the exact text, then wait for a yes, unless you explicitly waive review for that specific message. **ChatGPT enforces the conversation rule.** The app cannot verify what was displayed or spoken. Leave sending disabled if you need independent approval.
+New installs start **read-only**. Enabling replies requires a separate opt-in on the Mac and in the relay. In chat or voice, ChatGPT should use the name you gave when it identifies one person. It should mention an address only when needed to distinguish recipients or when there is no name.
+
+ChatGPT is instructed to confirm every recipient and read the entire message verbatim, then wait for a yes, unless you explicitly waive review for that specific message. **ChatGPT enforces the conversation rule.** The app cannot verify what was displayed or spoken. Leave sending disabled if you need independent approval.
 
 Drafts expire after three minutes. A send checks the original text, recipients, account and route again and allows one attempt. A submitted result means Messages accepted the request. Delivery is unconfirmed.
 

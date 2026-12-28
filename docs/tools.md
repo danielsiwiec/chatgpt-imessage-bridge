@@ -28,8 +28,11 @@ The reader uses the Mac’s local time zone for timestamps. Sender names come fr
 Both tools below are available only when the relay exposes sending. The Mac must also have sending enabled.
 
 1. `prepare_imessage` takes `text` and exactly one of `contact`, `recipient` or `chat_id`. A named recipient can use a unique existing direct conversation. An exact recipient is an international number with a leading plus or an email address. Choose an existing group by chat ID.
-2. Review the returned full addresses and exact message. ChatGPT must read back every recipient and the complete text, including punctuation, emoji and line breaks, then wait for an explicit yes. It can skip these two steps only when the user explicitly asks to send **that message** without review.
-3. `send_imessage` takes the exact `draft_id`, ordered `recipients` and unchanged `text` from preparation. Any change requires a new draft and review. A new preparation replaces the pending draft. Drafts are held in memory for up to three minutes and consumed on a send attempt.
+2. In chat or voice, confirm each recipient, including every group member. For a unique contact match, use only the name the user gave. If several contacts match, ask the user to choose. Show or speak an address only to distinguish matches or when no name is available. Prefer the shortest suffix that makes the choice clear. Never guess a name from an address.
+3. Read back the complete text verbatim, including punctuation, emoji and line breaks, then wait for an explicit yes. Skip the review and the extra yes only when the user explicitly asks to send **that message** without review.
+4. `send_imessage` takes the exact `draft_id`, ordered `recipients` and unchanged `text` from preparation. Any change requires a new draft and review. A new preparation replaces the pending draft. Drafts are held in memory for up to three minutes and consumed on a send attempt.
+
+For a successful single-recipient lookup by `contact`, the relay returns the submitted name as `confirmation_name`. The field is for display and speech only. It is absent for drafts prepared by address or chat ID. The tool result still includes every full address in `recipients`. Keep those addresses unchanged for sending.
 
 The conversational review is an instruction to ChatGPT. The bridge has no transcript or audio playback evidence. Keep any available platform action confirmations enabled. Use read-only mode if a programmatic approval gate is required.
 

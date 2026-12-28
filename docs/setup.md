@@ -89,7 +89,7 @@ In ChatGPT, connect the private iMessage plugin created for the Site. Check **Pl
 
 Read [the review rules](tools.md#reviewing-a-reply) first. Open Messages and use one connected iMessage account. Stop the job, move the existing app to Trash, then repeat the install command with `--allow-send`. Keep the same origin and Keychain enrollment. Recheck Full Disk Access, run `./scripts/bridge permissions` and allow Automation for Messages. Recheck status and start the job. Set `BRIDGE_ALLOW_SEND` to the exact string `1` and republish the private Site. The plugin should now expose both reply tools.
 
-For a safe check, ask ChatGPT to prepare a draft for a known contact and **leave it unsent**. The draft shows the full address and expires automatically. To turn sending off, remove the relay setting, republish, and reinstall locally without `--allow-send`.
+For a safe check, ask ChatGPT to prepare a draft for a known contact and **leave it unsent**. For a unique match, expect the name you gave and the complete message in the confirmation. The tool result still contains the exact address. The draft expires automatically after three minutes. To turn sending off, remove the relay setting, republish, and reinstall locally without `--allow-send`.
 
 ## Upgrade, revoke or remove
 
