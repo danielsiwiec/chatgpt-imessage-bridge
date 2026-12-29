@@ -262,8 +262,20 @@ import Foundation
         try check("await_reply", watch, [burst[0], burst[0]], anchor, accepted: false)
         try check("await_reply", watch.merging(["chat_id": 6]) { _, v in v }, burst, anchor, accepted: false)
         let later = burst[0].merging(["sent_at": "2026-01-10T02:03:05-08:00"]) { _, v in v }
-        try check("await_reply", watch, [burst[1], later], anchor, accepted: true)
-        try check("await_reply", watch, [later, burst[1]], anchor, accepted: false)
+        try check("await_reply", watch, [burst[1], later], anchor, accepted: false)
+        try check("await_reply", watch, [later, burst[1]], anchor, accepted: true)
+        try check("await_reply", watch, [burst[1], burst[0]], anchor, accepted: false)
+        let pin: Object = ["chat_id": 5, "service": "sms", "wait_ms": 0, "from_now": true]
+        try check("await_reply", pin, [], anchor, accepted: true)
+        try check("await_reply", pin, [burst[0]], anchor, accepted: false)
+        try check("await_reply", pin, [], ["anchor_id": 10, "truncated": true], accepted: false)
+        for bad: Object in [
+            ["after_id": 10], ["from_now": false], ["from_now": 1], ["from_now": "true"],
+            ["from_now": NSNull()], ["chat_id": 0], ["extra": true], ["wait_ms": 1],
+        ] {
+            precondition(!Enrollment.validInbox("await_reply", pin.merging(bad) { _, new in new }))
+        }
+        precondition(!Enrollment.validInbox("await_reply", pin.filter { $0.key != "chat_id" }))
         for patch: Object in [
             ["id": 10], ["id": 9], ["from_me": true], ["chat_id": 6], ["service": "imessage"],
             ["text_status": "parse_error"], ["sender": "unmasked"],

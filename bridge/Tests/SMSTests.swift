@@ -69,7 +69,7 @@ import Foundation
                 precondition(Set(args.keys) == ["address","since_ms","watermark","store","sha256","wait_ms"])
                 precondition(args["sha256"] as? String ==
                     "4e002845e7b5dcde3c3f1ad28930f4ba1b6db8b85f8fd3f3e2d9308a788af098")
-                precondition(args["wait_ms"] as? Int64 == 3500)
+                precondition(args["wait_ms"] as? Int64 == 0)
                 if outcome == "unavailable" { throw DraftBook.Failure.unavailable }
                 if outcome == "sent" { return ["status": outcome, "message_id": 9] }
                 return ["status": outcome]
@@ -181,6 +181,7 @@ import Foundation
             precondition(attempts == before + 1 && checks == attempts)
         }
         delayedReceipt(sms, args)
+        try restartReceipt(sms, args, device, fixture)
         print(
             "PASS exact SMS route, one-use drafts, transport separation, account changes and no retry")
     }
@@ -226,7 +227,7 @@ import Foundation
         precondition(call("submit_sms", first)["status"] as? String == "unverified")
         let firstQuery = pendingQuery
         precondition(check(first)["status"] as? String == "unverified")
-        precondition(pendingQuery["wait_ms"] as? Int64 == 750)
+        precondition(pendingQuery["wait_ms"] as? Int64 == 0)
         now += 10000
         baseline = 12
         let second = prepare()
@@ -271,6 +272,86 @@ import Foundation
         }
         precondition(attempts == 4)
         print("PASS correlated SMS verification, bounded row ranges, timeout recovery and expiry")
+    }
+
+    private static func restartReceipt(
+        _ route: DraftBook.Route, _ args: Object, _ device: Enrollment, _ fixture: Object
+    ) throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: home) }
+        var now: Int64 = 1_800_000_000_000
+        var watermark = 9
+        var attempts = 0
+        var checks = 0
+        var response: Object = ["status": "unverified"]
+        func agent(_ endpoint: Enrollment) -> DraftBook {
+            DraftBook(clock: { now }, lookup: { _ in fatalError() }, lookupSMS: { _ in route },
+                smsReceipt: { query in
+                    if query.count == 1 {
+                        return ["since_ms": now, "watermark": watermark, "store": String(repeating: "a", count: 64)]
+                    }
+                    precondition(query["wait_ms"] as? Int64 == 0)
+                    checks += 1
+                    return response
+                },
+                smsEnrollment: endpoint, fileHome: home,
+                attempt: { _, _, _ in attempts += 1; return true })
+        }
+        func submit(_ book: DraftBook) -> Object {
+            var draft = book.execute("sms_draft", args, deadline: now + 10_000)
+            draft.removeValue(forKey: "expires_at")
+            let proof = book.execute("submit_sms", draft, deadline: now + 10_000)
+            precondition(proof["status"] as? String == "unverified")
+            return draft
+        }
+        func probe(_ book: DraftBook, _ draft: Object) -> Object {
+            book.execute("check_sms_send", ["correlation_id": draft["draft_id"]!], deadline: now + 10_000)
+        }
+        let first = submit(agent(device))
+        now += 2000
+        watermark = 12
+        let second = submit(agent(device))
+        let folder = home.appendingPathComponent("Library/Caches/local.chatgpt.MessageBridge")
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        precondition(files.count == 1)
+        let path = files[0]
+        let sealed = try Data(contentsOf: path)
+        let storage = try device.open("local-sms-receipts-v1", sealed)
+        let decoded = storage["receipts"] as! [String: Object]
+        let firstID = first["draft_id"] as! String
+        precondition(decoded[firstID]?["through_id"] as? Int == 12)
+        precondition(decoded[firstID]?["text"] == nil)
+        precondition(sealed.range(of: Data(firstID.utf8)) == nil)
+        precondition((try? device.open("job", sealed)) == nil)
+        // The cache remains isolated if the relay owner or key changes.
+        var different = fixture
+        different["owner"] = "another-installation"
+        let other = try Enrollment(JSONSerialization.data(withJSONObject: different))
+        precondition(probe(agent(other), first)["status"] as? String == "unknown")
+        different = fixture
+        different["key"] = Data(repeating: 8, count: 32).base64EncodedString()
+        let rekeyed = try Enrollment(JSONSerialization.data(withJSONObject: different))
+        precondition(probe(agent(rekeyed), first)["status"] as? String == "unknown")
+        response = ["status": "sent", "message_id": 13]
+        precondition(probe(agent(device), first)["status"] as? String == "unverified")
+        precondition(probe(agent(device), second)["message_id"] as? Int == 13)
+        response = ["status": "sent", "message_id": 10]
+        precondition(probe(agent(device), first)["message_id"] as? Int == 10)
+        let count = checks
+        let restored = agent(device)
+        precondition(probe(restored, second)["message_id"] as? Int == 13)
+        precondition(probe(restored, first)["message_id"] as? Int == 10)
+        precondition(checks == count)
+        let replay = restored.execute("submit_sms", first, deadline: now + 10_000)
+        precondition(replay["error"] as? String == "draft_unavailable" && attempts == 2)
+        try Data("damaged".utf8).write(to: path, options: .atomic)
+        precondition(probe(agent(device), first)["status"] as? String == "unknown")
+        try sealed.write(to: path, options: .atomic)
+        now += 900_000
+        precondition(probe(agent(device), second)["status"] as? String == "unknown")
+        precondition(!FileManager.default.fileExists(atPath: path.path))
+        print("PASS encrypted receipt restart, bounded range, no send replay, isolation and expiry")
     }
 
     private static func general() {

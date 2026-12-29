@@ -54,10 +54,10 @@ class AwaitReplyTests(unittest.TestCase):
     def wait(self, **args):
         return await_reply(self.db, {"service": "imessage", "wait_ms": 0, **args}, self.resources)
 
-    def test_replies_exclude_backfill_reactions_cross_chat_and_outgoing(self):
+    def test_replies_include_late_rows_exclude_reactions_cross_chat_and_outgoing(self):
         self.add(1, date=999)
         self.sent(2, date=9)
-        self.add(3, date=8)
+        self.add(3, date=8, text="late arrival")
         self.add(4, date=9, associated_message_type=2000)
         self.add(5, date=9, service="SMS")
         self.add(6, date=9, chat=2)
@@ -71,8 +71,8 @@ class AwaitReplyTests(unittest.TestCase):
         self.assertFalse(result["truncated"])
         self.assertEqual(result["anchor_id"], 2)
         self.assertEqual([(m["id"], m["text"]) for m in result["messages"]],
-                         [(8, "first"), (10, "second")])
-        row = result["messages"][0]
+                         [(3, "late arrival"), (8, "first"), (10, "second")])
+        row = result["messages"][1]
         self.assertEqual((row["id"], row["chat_id"], row["text"], row["sender_name"]),
                          (8, 1, "first", "Alex Example"))
         self.assertFalse(row["from_me"])
@@ -99,7 +99,7 @@ class AwaitReplyTests(unittest.TestCase):
         ])
         self.assertNotIn("123456", str(result))
 
-    def test_group_burst_resolves_all_senders_once_in_chronological_order(self):
+    def test_group_burst_resolves_all_senders_once_in_arrival_order(self):
         self.conn.execute("INSERT INTO handle VALUES (2, '+12025550124')")
         self.lookup.return_value = ({"+12025550123": "Alex Example", "+12025550124": "Sam Example"}, set())
         self.sent(1, chat=2)
@@ -108,7 +108,7 @@ class AwaitReplyTests(unittest.TestCase):
         result = self.wait(after_id=1)
         self.lookup.assert_called_once()
         self.assertEqual([(m["text"], m["sender_name"]) for m in result["messages"]],
-                         [("Earlier", "Alex Example"), ("Later", "Sam Example")])
+                         [("Later", "Sam Example"), ("Earlier", "Alex Example")])
         self.assertNotIn("+12025550", str(result))
 
     def test_sms_page_boundary_for_same_second_replies(self):
@@ -121,6 +121,55 @@ class AwaitReplyTests(unittest.TestCase):
         next_page = self.wait(after_id=page["messages"][-1]["id"], service="sms")
         self.assertFalse(next_page["truncated"])
         self.assertEqual([m["id"] for m in next_page["messages"]], [22, 23])
+
+    def test_from_now_anchors_incoming_only_without_content_or_contacts(self):
+        self.add(1, date=500, service="SMS", text="older")
+        self.add(2, date=400, service="MMS", text="last")
+        self.add(3, date=600, service="SMS", chat=2)
+        self.add(4, date=700, service="SMS", is_deleted=1)
+        self.add(5, date=800, service="SMS", associated_message_type=2000)
+        self.add(6, date=900, service="iMessage")
+        self.assertEqual(self.wait(chat_id=1, service="sms"), {"error": "anchor_not_found"})
+        pin = self.wait(chat_id=1, service="sms", from_now=True)
+        self.assertEqual(pin, {"anchor_id": 2, "messages": [], "truncated": False})
+        self.assertEqual(self.wait(chat_id=1, from_now=True)["anchor_id"], 6)
+        self.assertEqual(self.wait(chat_id=2, from_now=True), {"error": "anchor_not_found"})
+        self.lookup.assert_not_called()
+        self.add(7, date=100, service="SMS", text="new")
+        self.sent(8, date=100, service="SMS")
+        self.add(9, date=90, service="SMS", text="newer")
+        observed = self.wait(after_id=pin["anchor_id"], chat_id=1, service="sms")
+        self.assertEqual([m["id"] for m in observed["messages"]], [7, 9])
+
+    def test_rolling_cursor_handles_older_dates_between_large_pages(self):
+        self.sent(1, date=1000)
+        for mid in range(2, 47):
+            self.add(mid, date=1000 - mid // 2)
+        first = self.wait(chat_id=1, after_id=1)
+        self.assertEqual([m["id"] for m in first["messages"]], list(range(2, 22)))
+        self.assertTrue(first["truncated"])
+        # Another text arrives while the first page is being handled.
+        self.add(47, date=1)
+        second = self.wait(chat_id=1, after_id=21)
+        self.assertEqual([m["id"] for m in second["messages"]], list(range(22, 42)))
+        self.assertTrue(second["truncated"])
+        third = self.wait(chat_id=1, after_id=41)
+        self.assertEqual([m["id"] for m in third["messages"]], list(range(42, 48)))
+        self.assertFalse(third["truncated"])
+        self.assertEqual(self.wait(chat_id=1, after_id=47)["messages"], [])
+
+    def test_from_now_rejects_unscoped_ambiguous_and_malformed_requests(self):
+        self.sent(1)
+        self.add(2)
+        self.conn.execute("INSERT INTO chat_message_join VALUES (2,2)")
+        self.assertEqual(self.wait(chat_id=1, from_now=True), {"error": "anchor_not_found"})
+        for args in ({"from_now": True}, {"after_id": 1, "from_now": True},
+                     {"chat_id": 1, "after_id": 1, "from_now": True},
+                     {"chat_id": 1, "wait_ms": 1, "from_now": True},
+                     {"chat_id": 1, "from_now": True, "extra": True},
+                     *({"chat_id": 1, "from_now": invalid} for invalid in (False, 1, 0, "true", None))):
+            self.assertEqual(self.wait(**args), {"error": "invalid_arguments"})
+        self.lookup.assert_not_called()
 
     def test_long_replies_truncate_by_byte_budget_without_skipping_messages(self):
         self.sent(1)

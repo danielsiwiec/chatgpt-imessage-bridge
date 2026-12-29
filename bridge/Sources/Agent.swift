@@ -244,6 +244,7 @@ private func runLoopAgent(_ origin: URL, _ endpoint: Enrollment) async {
     let drafts = sendingEnabled
         ? DraftBook(clock: nowMillis, lookup: lookupRoute, lookupSMS: lookupSMSRoute,
             smsReceipt: { try readLocal("sms_receipt", $0) },
+            smsEnrollment: endpoint,
             fileRead: { try readLocal("attachment_receipt", $0) },
             fileAttempt: attemptFile, attempt: attemptMessage)
         : nil

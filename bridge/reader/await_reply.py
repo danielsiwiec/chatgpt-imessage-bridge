@@ -16,15 +16,18 @@ _PAGE_SIZE = 20
 
 def _valid(args):
     return (type(args) is dict and {"service", "wait_ms"} <= args.keys()
-            and not args.keys() - {"service", "wait_ms", "chat_id", "after_id"}
+            and not args.keys() - {"service", "wait_ms", "chat_id", "after_id", "from_now"}
             and bool(args.keys() & {"chat_id", "after_id"})
+            and ("from_now" not in args or
+                 (args["from_now"] is True and "chat_id" in args and "after_id" not in args
+                  and args["wait_ms"] == 0))
             and args["service"] in ("imessage", "sms")
             and type(args["wait_ms"]) is int and 0 <= args["wait_ms"] <= 5500
             and all(type(args[k]) is int and 1 <= args[k] <= _MAX_ID
                     for k in args.keys() & {"chat_id", "after_id"}))
 
 
-def _anchor(store, mid, cid):
+def _anchor(store, mid, cid, *, from_now=False):
     # Apply the normal service, event and content checks inside SQLite.
     # Only IDs and a timestamp are needed. Never project the anchor body.
     visible, trim, _ = store.content_filter()
@@ -32,19 +35,21 @@ def _anchor(store, mid, cid):
         select = "m.ROWID=?"
         key = mid
     else:
-        select = """m.is_from_me=1 AND m.ROWID IN (
+        select = """m.ROWID IN (
             SELECT message_id FROM main.chat_message_join WHERE chat_id=?
             AND typeof(message_id)='integer' AND typeof(chat_id)='integer')"""
+        if not from_now:
+            select += " AND m.is_from_me=1"
         key = cid
     row = store.conn.execute(f"""
         SELECT m.ROWID, m.date FROM main.message m
         WHERE {select} AND {' AND '.join(store.conditions())} AND {visible}
-        ORDER BY m.date DESC, m.ROWID DESC LIMIT 1
+        ORDER BY m.ROWID DESC LIMIT 1
     """, (key, trim)).fetchone()
     if not row:
         return None
     # Check *all* links, including dangling and invalid links. An ambiguous
-    # latest send is never a reason to silently use an older conversation.
+    # newest row is never a reason to silently use an older conversation.
     links = store.conn.execute("""
         SELECT c.ROWID, typeof(j.message_id), typeof(j.chat_id)
         FROM main.chat_message_join j LEFT JOIN main.chat c ON c.ROWID=j.chat_id
@@ -74,11 +79,16 @@ def await_reply(db: Path, args: dict, resources: Path) -> dict:
         store = _Store(conn, sms=args["service"] == "sms")
         if not _REQUIRED <= store.cols or not store.linked:
             return _FAILED
-        anchor = _anchor(store, pinned[0] if pinned else args.get("after_id"), args.get("chat_id"))
+        anchor = _anchor(store, pinned[0] if pinned else args.get("after_id"), args.get("chat_id"),
+                         from_now=args.get("from_now", False))
         if anchor is None or (pinned is not None and anchor != pinned):
             return _MISSING
+        if args.get("from_now"):
+            # Pin a chat even when no outgoing message exists. The first poll
+            # begins after this exact row, including arrivals during setup.
+            return anchor, [], False
         rows, more = store.messages("inbox_recent", {"chat_id": anchor[2], "direction": "received"},
-                                    _PAGE_SIZE, deadline, after=anchor[:2])
+                                    _PAGE_SIZE, deadline, after=anchor[0])
         if not rows and more:
             return _FAILED
         return anchor, rows, more

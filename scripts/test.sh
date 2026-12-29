@@ -6,6 +6,8 @@ python3 -B -m unittest discover -s scripts -p 'test_*.py'
 python3 -B -m unittest discover -s bridge/reader/tests
 node relay/scripts/build.mjs --check
 node relay/events-test.mjs
+node relay/stream-test.mjs
+node relay/sms-test.mjs
 if [[ "$(uname -s)" != Darwin ]]; then
     node relay/test.mjs
     echo 'Reader and relay complete. Run on macOS for Swift and app checks.'

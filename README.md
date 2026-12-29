@@ -40,6 +40,12 @@ Messages on the Mac supplies the conversation history. The bridge runs at login,
 
 **Requested content enters ChatGPT.** The relay also processes plaintext while handling a request. The local reader masks addresses and hides some sensitive texts, but it can miss private information. Draft tool results include exact recipient addresses even when ChatGPT confirms a recipient by name alone.
 
+## Live conversations
+
+Ask ChatGPT to follow a specific chat until you say stop. A [conversation subscription](docs/tools.md#monitoring-an-ongoing-conversation) keeps collecting incoming messages across sends. The relay stores encrypted batches until ChatGPT acknowledges them or you cancel. Short, one-off watches are still available.
+
+Live support prioritizes that chat for 30 minutes and targets detection within three seconds. Automatic notifications require a ChatGPT event task for `conversation.reply`. Task scheduling and device sync can add delay. You can check pending replies even if a notification fails.
+
 ## Get started
 
 You need a Mac signed in to Messages, Python 3.11+, Xcode Command Line Tools, Node.js 24+, and access to a private ChatGPT Site with MCP, D1, runtime secrets and service access. Each installation has its own Site, account and credentials. The source here contains no hosted service or shared account.
@@ -58,7 +64,7 @@ New installs start **read-only**. Enabling replies requires a separate opt-in on
 
 ChatGPT is instructed to confirm every recipient and read the entire message verbatim, then wait for a yes, unless you explicitly waive review for that specific message. **ChatGPT enforces the conversation rule.** The app cannot verify what was displayed or spoken. Leave sending disabled if you need independent approval.
 
-Drafts expire after three minutes. A send checks the original text, recipients, account and route again and allows one attempt. For iMessage, `submitted` means the bridge handed the request to Messages. For SMS, the bridge checks the new outgoing record. Only `sent` confirms that Messages marked the exact SMS as sent. Neither result proves delivery.
+Drafts expire after three minutes. A send checks the original text, recipients, account and route again and allows one attempt. For iMessage, `submitted` means the bridge handed the request to Messages. For SMS, `send_sms` returns a queue receipt and the bridge checks Messages in the background. Use `check_sms_send` to retrieve the result. Only `sent` confirms that Messages marked the exact SMS as sent. Neither result proves delivery.
 
 You can also [enable SMS sending](docs/setup.md#optional-sms) for saved contacts, full international phone numbers and four- to six-digit short codes. Ask for SMS explicitly. The Mac needs a verified SMS account in Messages and an active paired iPhone with text message forwarding. You can limit SMS to one five-digit code if you prefer.
 
@@ -66,7 +72,7 @@ You can also [enable SMS sending](docs/setup.md#optional-sms) for saved contacts
 
 - One active macOS user, one private relay and one enrolled Mac. The Mac must be awake, online and logged in.
 - Reads include iMessage and SMS/MMS attachments. [File sends](docs/tools.md#attachments) support one file per draft, up to 8 MiB for iMessage or 1 MiB for MMS. Carrier support and lower limits may apply. Plain SMS carries text only.
-- [SMS receipts](docs/tools.md#sms-receipts-and-follow-ups) let you verify one send, get its message ID and optionally start a reply watch without reopening the conversation.
+- [SMS receipts](docs/tools.md#sms-receipts-and-follow-ups) include the verified message ID and can start a requested reply watch automatically after verification.
 - [Reply watches](docs/tools.md#watching-for-a-reply) collect incoming messages in order for five minutes by default. Automatic notifications require a saved ChatGPT event task. Check a watch by ID or inspect registration without retrieving the replies.
 - Carrier messaging supports one recipient per send. Reactions, edits, deletions and group creation remain manual.
 - macOS 13 is the app’s build target. Messages uses a private database format and macOS updates can affect reading or routing.
@@ -76,7 +82,7 @@ You can also [enable SMS sending](docs/setup.md#optional-sms) for saved contacts
 | --- | --- |
 | [bridge/Sources](bridge/Sources) | Swift app, Keychain, local Contacts, relay protocol and optional Messages automation |
 | [bridge/reader](bridge/reader) | Isolated Python reader, text decoding and conversation matching |
-| [relay](relay) | ChatGPT Sites Worker, MCP tool definitions and D1 migration |
+| [relay](relay) | ChatGPT Sites Worker, MCP tool definitions and D1 migrations |
 | [scripts](scripts) | Local build, setup, login service and offline tests |
 
 This is an independent project. Apple and OpenAI do not maintain it.

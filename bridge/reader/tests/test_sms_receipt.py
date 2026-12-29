@@ -146,6 +146,32 @@ class ReceiptTests(unittest.TestCase):
         self.conn.execute("UPDATE message SET text='other' WHERE ROWID=?", (first,))
         self.check(through_id=later["watermark"])
 
+    def test_deferred_proof_requires_one_exact_finished_candidate(self):
+        self.add(text="different earlier text")
+        self.add(text=None, attributedBody=_archive("different later text"))
+        mid = self.add(is_sent=0, is_finished=0, error=5)
+        self.check()  # A transient error on a pending row is not terminal.
+        self.conn.execute("UPDATE message SET is_sent=1, is_finished=1, error=0 WHERE ROWID=?", (mid,))
+        self.add(service="iMessage")  # Same body and address, different service.
+        self.check("sent", mid)
+        pending = self.add(text="partial", is_sent=0, is_finished=0)
+        self.check()
+        self.conn.execute("UPDATE message SET is_sent=1, is_finished=1 WHERE ROWID=?", (pending,))
+        self.check("sent", mid)
+        self.add(text=None, attributedBody=b"malformed")
+        self.check()
+
+    def test_deferred_proof_conflicts_and_bounded_scan(self):
+        mid = self.add()
+        self.add()
+        self.check()
+        self.check("sent", mid, through_id=mid)
+        self.args = self.baseline(self.address)
+        self.add()
+        for _ in range(16):
+            self.add(text="different")
+        self.check()  # Do not infer a unique candidate from a partial page.
+
     def test_no_id_from_failed_or_out_of_range_rows(self):
         self.add(ROWID=2**53)
         self.check()

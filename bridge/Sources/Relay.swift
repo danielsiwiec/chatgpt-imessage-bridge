@@ -158,11 +158,16 @@ struct Enrollment {
             return UUID(uuidString: id)?.uuidString.lowercased() == id
         }
         if op == "await_reply" {
-            guard Set(args.keys).isSubset(of: ["service", "after_id", "chat_id", "wait_ms"]),
+            guard Set(args.keys).isSubset(of: ["service", "after_id", "chat_id", "wait_ms", "from_now"]),
                 let service = args["service"] as? String, ["imessage","sms"].contains(service),
-                FileContract.number(args["wait_ms"], 0...5500) != nil,
+                let wait = FileContract.number(args["wait_ms"], 0...5500),
                 args["chat_id"] != nil || args["after_id"] != nil
             else { return false }
+            if let pin = args["from_now"] {
+                guard let flag = pin as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(),
+                    flag.boolValue, wait == 0, args["chat_id"] != nil, args["after_id"] == nil
+                else { return false }
+            }
             return ["chat_id","after_id"].allSatisfy { args[$0] == nil || positiveID(args[$0]) != nil }
         }
         if ["attachment_chunk", "file_draft", "submit_file"].contains(op) {
@@ -405,6 +410,7 @@ struct Enrollment {
                     guard let anchor = Self.positiveID(page.removeValue(forKey: "anchor_id")),
                         args["after_id"] == nil || anchor == Self.positiveID(args["after_id"]),
                         let rows = page["messages"] as? [Object], rows.count <= 20,
+                        args["from_now"] == nil || rows.isEmpty,
                         !rows.isEmpty || page["truncated"] as? Bool == false
                     else { throw BridgeError.invalid }
                     // Even when only the anchor was supplied, every reply must
@@ -416,14 +422,10 @@ struct Enrollment {
                     query["direction"] = "received"
                     query["limit"] = 20
                     try Self.validateInboxPage("recent", query, page)
-                    let formatter = ISO8601DateFormatter()
-                    var previous = Date.distantPast
+                    var cursor = anchor
                     for row in rows {
-                        guard let id = Self.positiveID(row["id"]), id > anchor,
-                            let stamp = row["sent_at"] as? String,
-                            let date = formatter.date(from: stamp), date >= previous
-                        else { throw BridgeError.invalid }
-                        previous = date
+                        guard let id = Self.positiveID(row["id"]), id > cursor else { throw BridgeError.invalid }
+                        cursor = id
                     }
                 }
             } else if op == "attachment_chunk" {

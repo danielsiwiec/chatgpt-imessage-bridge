@@ -17,6 +17,7 @@ _ADDRESS = re.compile(r"[0-9]{4,6}|\+[1-9][0-9]{6,14}")
 _HEX = re.compile(r"[0-9a-f]{64}")
 _AFTER = {"address", "since_ms", "watermark", "store", "sha256", "wait_ms"}
 _MAX_ID = 2**53 - 1
+_SCAN_LIMIT = 16
 _EPOCH_MS = 978307200000
 
 
@@ -103,17 +104,32 @@ def _candidate(conn, args, deadline):
                (m.handle_id=0 OR m.handle_id IN (SELECT id FROM peers))))
           AND (SELECT count(*) FROM main.chat_message_join x WHERE x.message_id=m.ROWID)=1
           AND {' AND '.join(checks)}
-        LIMIT 2
+        LIMIT ?
     """, [addr, *guids[:2], args["watermark"], args.get("through_id", _MAX_ID)]
-         + [addr, *guids] * 2).fetchall()
-    # A second possible submission makes attribution unsafe. No projections
-    # of unrelated bodies or arbitrary identifiers, even for diagnostics.
+         + [addr, *guids] * 2 + [_SCAN_LIMIT + 1]).fetchall()
     result = {"status": "unverified", "count": len(rows)}
-    if len(rows) != 1:
+    if len(rows) > _SCAN_LIMIT:
         return result
-    mid, date, service, error, finished, sent, delivered_flag, sms_chat = rows[0]
-    if not _fresh(date, args["since_ms"]):
-        return {"status": "unverified", "count": 0}
+    # A delayed check can see other outgoing messages to the same address.
+    # Discard only rows that can be ruled out. A pending or undecodable
+    # second candidate prevents confirmation even if one row already matches.
+    selected = None
+    for row in rows:
+        if not _fresh(row[1], args["since_ms"]):
+            continue
+        proof = _evidence(conn, cols, row, args["sha256"])
+        if len(rows) > 1 and proof["finished"] and (
+                proof["match"] is False or proof["service"] in ("imessage", "rcs")):
+            continue
+        if selected is not None:
+            return result
+        selected = proof
+    return selected or {"status": "unverified", "count": 0}
+
+
+def _evidence(conn, cols, row, digest):
+    mid, _, service, error, finished, sent, delivered_flag, sms_chat = row
+    result = {"status": "unverified", "count": 1}
     encoded = "NULL"
     if "attributedbody" in cols:
         encoded = """CASE WHEN (text IS NULL OR text='') AND typeof(attributedBody)='blob'
@@ -123,7 +139,7 @@ def _candidate(conn, args, deadline):
                     THEN text END, {encoded} FROM main.message WHERE ROWID=?
     """, (mid,)).fetchone()
     body = raw or decode_body(archive)
-    match = sha256(body.encode("utf-8")).hexdigest() == args["sha256"] if body else None
+    match = sha256(body.encode("utf-8")).hexdigest() == digest if body else None
 
     def flag(value):
         return bool(value) if type(value) is int and value in (0, 1) else None
@@ -134,7 +150,7 @@ def _candidate(conn, args, deadline):
     if match and service == "SMS" and sms_chat and result["error_code"] is not None:
         if not error and result["finished"] and result["sent"]:
             result.update(status="sent", message_id=mid)
-        elif error and result["sent"] is False and not result["delivered"]:
+        elif error and result["finished"] and result["sent"] is False and not result["delivered"]:
             result["status"] = "failed"
     return result
 

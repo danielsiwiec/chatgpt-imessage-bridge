@@ -394,13 +394,13 @@ class _Store:
             if not self.linked:
                 return _FAILED
             if after is not None:
-                # Seek only beyond the pinned cursor. Do not rebuild a list
-                # of all historical message IDs on each empty poll.
-                conditions.append("""m.ROWID>? AND m.date>=? AND EXISTS (
+                # A newly inserted reply can have an earlier display date.
+                # Both the seek predicate and ordering must use the same row key.
+                conditions.append("""m.ROWID>? AND EXISTS (
                     SELECT 1 FROM main.chat_message_join j
                     WHERE j.message_id=m.ROWID AND j.chat_id=?
                     AND typeof(j.message_id)='integer' AND typeof(j.chat_id)='integer')""")
-                params.extend(after)
+                params.append(after)
             else:
                 conditions.append("""m.ROWID IN (
                     SELECT j.message_id FROM main.chat_message_join j
@@ -441,12 +441,12 @@ class _Store:
         fields = f"m.ROWID, m.is_from_me, m.date, {raw}, {body}, {read}, {source}, {self.sms_status()}"
         # Check eligibility in SQLite, then fetch a body only for the winning
         # message in each conversation, inside the same read-only transaction.
-        order = "ASC" if after is not None else "DESC"
+        order = "m.ROWID ASC" if after is not None else "m.date DESC, m.ROWID DESC"
         ids_only = grouped or after is not None
         rows = self.conn.execute(f"""
             SELECT {'m.ROWID' if ids_only else fields}
             FROM main.message m WHERE {' AND '.join(conditions)}
-            ORDER BY m.date {order}, m.ROWID {order} LIMIT ?
+            ORDER BY {order} LIMIT ?
         """, [*params, cap + 1])
         items = []
         seen = set()

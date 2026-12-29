@@ -74,7 +74,9 @@ function verify(request, id, ...secrets) {
   assert.equal(h['webhook-signature'], actual.join(' '))
 }
 
-const schema = (await rpc('list')).result.events[0]
+const schemas = (await rpc('list')).result.events
+assert.deepEqual(schemas.map((s) => s.name).sort(), ['conversation.reply', 'reply.received'])
+const schema = schemas.find((s) => s.name === params.name)
 assert.deepEqual(schema.delivery, ['webhook'])
 assert.equal(schema.name, params.name)
 assert.deepEqual(schema.inputSchema, schema.payloadSchema)
@@ -213,7 +215,7 @@ console.log('PASS scoped reply events, signed challenge, rotation, encrypted sta
   const discovery = (await mcp('server/discover')).result
   assert.ok(discovery.supportedVersions.includes(_meta['io.modelcontextprotocol/protocolVersion']))
   assert.deepEqual(discovery.capabilities.events, {})
-  assert.deepEqual((await mcp('events/list', { _meta })).result.events, [schema])
+  assert.deepEqual((await mcp('events/list', { _meta })).result.events, schemas)
   const selector = { chat_id: 7, service: 'sms' }
   const started = await tool('await_reply', selector)
   const args = { watch_id: started.watch_id }
@@ -325,8 +327,8 @@ console.log('PASS scoped reply events, signed challenge, rotation, encrypted sta
   }
   const second = await next()
   assert.equal(second.args.after_id, message.id)
-  assert.equal(sent.length, registered)
-  const question = { ...message, id: 43, text: 'What time?', sent_at: new Date(t).toISOString() }
+  assert.equal(sent.length, registered + 1)
+  const question = { ...message, id: 43, text: 'What time?', sent_at: new Date(t - 60000).toISOString() }
   assert.equal((await devicePost('result', { ticket: second.ticket, deadline: second.deadline,
     data: { messages: [question], anchor_id: message.id, truncated: false },
   })).status, 204)

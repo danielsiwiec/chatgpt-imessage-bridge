@@ -52,6 +52,42 @@ The reader tries plain text and supported attributed text, then applies privacy 
 
 Explain a placeholder briefly and keep reading later messages in the batch. Never infer the hidden text.
 
+## Monitoring an ongoing conversation
+
+For live support, subscribe once before the first send. Use this only when the user asks for ongoing monitoring. Get the exact `chat_id` and `service` from the selected conversation. Specify `service` on each call and event filter. It defaults to `imessage`. A shared thread can have separate `sms` and `imessage` subscriptions.
+
+| Step | Call | What to do |
+| --- | --- | --- |
+| Start | `subscribe_conversation` with `{"chat_id":42,"service":"sms","live_support":true}` | Keep the returned `subscription_id` across sends. The default anchor is the latest synced message, including an incoming one. Supply `after_id` on the first call to start after a known message instead. |
+| Notify | Register the MCP event `conversation.reply` with `{"chat_id":42,"service":"sms"}` | The event carries `subscription_id`, `cursor` and `detected_at`. Keep the chat selector with the task. |
+| Fetch | `pending_replies` with `{"chat_id":42,"service":"sms"}` | Make this the task’s first action. Process all `messages` in local arrival order. An empty array means there is nothing ready. |
+| Confirm | `acknowledge_replies` with the same selector and the exact `cursor` returned by the fetch | Only acknowledge after handling the whole batch. If `more_pending` is true, fetch again immediately. Finish pending replies before renewing notifications or recording progress. |
+| Stop | `unsubscribe_conversation` with `{"chat_id":42,"service":"sms"}` | On explicit request, stop collection and discard the queued copies. Remove the saved notification task too. |
+
+Up to eight subscriptions can run at once. Repeating `subscribe_conversation` preserves the position and queued messages. A new anchor on an existing subscription will not rewind it. Each collection saves the new messages and advances the Mac read position in one transaction. New arrivals can queue while a task handles an earlier batch.
+
+Use one consumer per conversation. The oldest batch, up to 20 replies, repeats until acknowledged. Deduplicate by `id` after a task interruption. A successful webhook never consumes a batch. Only a fetched batch at the head of the queue can be acknowledged. Retrying that acknowledgement is safe while its record remains available, up to 24 hours. Monitoring grants no authority to send.
+
+### Live support and timing
+
+`live_support: true` requests priority for 30 minutes. Repeat it to extend the window or set it to `false` to return to ordinary monitoring. The detection target is 3 seconds in live mode and 15 seconds otherwise. Device sleep, sync delays, competing work and ChatGPT task scheduling can add time. The bridge cannot guarantee a response deadline.
+
+If a notification is late during live support, add `wait_seconds: 20` to one `pending_replies` call. This waits on the queue for 15–30 seconds according to the chosen value and returns early when a batch is ready. It requires a running caller. It cannot wake a sleeping task.
+
+For diagnostics, call `pending_replies` with the same selector and `status_only: true`. This leaves the batch unread and returns `last_checked_at`, `collection_error`, `last_registration`, `webhook_active` and `webhook_expires_at`. Inspect `timing` for the current batch or `last_acknowledged` for the previous one. Use Unix milliseconds for relay times.
+
+- Message `sent_at` is the source timestamp. `detected_at` is when the relay observed the batch. The source time may differ from local arrival.
+- `webhook_sent_at`, `webhook_accepted_at`, `webhook_attempts` and `webhook_status` describe delivery to the connector. Acceptance does not establish task execution.
+- Timing also reports `acceptance_to_fetch_ms` for the delay between the connector accepting a webhook and the first read. Pass `task_started_at` on a normal fetch only if the runtime supplies the actual start time. Otherwise it stays unknown. `first_fetch_at` is the first read the relay can observe. `acknowledged_at` records completion.
+
+### Troubleshooting conversation notifications
+
+Collection continues until cancelled even if the callback expires or the task is removed. Renew the webhook by `refreshBefore` (at most 24 hours). Reuse the same filter. Replacing a callback verifies the new destination before switching and preserves the queue. `events/unsubscribe` removes only the callback.
+
+Check saved tasks and `last_registration` before retrying. For registration errors, inspect `error.data.reason`, `retryable` and `action`. `not_observed` means the relay has no record of the attempt. `verified` confirms the callback challenge only. For `registration_conflict`, check current status before retrying. Never share a callback URL or signing secret.
+
+For `queue_full`, drain and acknowledge batches. Collection pauses at 64 pending batches per conversation and resumes from the saved position when space opens. For `capacity_reached`, review existing subscriptions with the user. If an anchor is missing, drain any saved replies and check the original chat before restarting from a verified message. Recovery depends on the local archive retaining the messages.
+
 ## Watching for a reply
 
 Ask “Watch for a reply to my last message to Alex for five minutes. Let me know when it arrives.” The agent can keep working after starting the watch.
@@ -60,13 +96,13 @@ Ask “Watch for a reply to my last message to Alex for five minutes. Let me kno
 | --- | --- | --- |
 | `await_reply` | `{"after_id":123,"timeout_seconds":300}` | Return a watch ID immediately. Look for the next incoming message in the same chat and service. |
 | `await_reply` | `{"service":"sms","chat_id":42}` | Use the latest outgoing SMS/MMS in that conversation when the Mac first checks. |
-| `check_reply` | Supply the returned `watch_id` | Return the current state and accumulated incoming messages in chronological order. |
+| `check_reply` | Supply the returned `watch_id` | Return the current state and accumulated messages in local arrival order. |
 | `check_reply` | Supply `watch_id` and `status_only: true` | Return the watch state and latest registration outcome without returning the reply. |
 | `cancel_reply` | Supply the returned `watch_id` | Stop the watch and discard its saved reply. |
 
 Prefer `after_id` to track a specific message. Supply both IDs to require a matching conversation. For grouped previews use the preview message ID. A reply here means the next incoming message in that conversation. It can be from any participant and does not need to quote the original. The Mac checks for replies even when the first response arrived just before registration. Leave it online and signed in.
 
-Up to four watches can run concurrently. The duration is 1–900 seconds with a default of 300. A watch starts as `pending`. Once `received`, its results continue to grow through the original window. A later check returns the whole batch, so use message IDs to avoid showing the same reply twice. A single SMS can wait about 3.5 seconds for a follow-up before the one-time notification. Manual checks show the current batch immediately.
+Up to four watches can run concurrently. The duration is 1–900 seconds with a default of 300. A watch starts as `pending`. Once `received`, its results continue to grow through the original window. A later check returns the whole batch, so use message IDs to avoid showing the same reply twice. The first detected reply can trigger a one-time notification immediately. Later replies can join the same batch. For ongoing alerts, use a [conversation subscription](#monitoring-an-ongoing-conversation).
 
 Each batch holds up to 20 replies within the response size limit. When `truncated` is true, start a continuation with `await_reply` using `next_after_id` as `after_id` and the same service and chat. A `refresh_error` means the bridge preserved earlier replies but could not collect more. An `expired` watch saw no reply. Results remain available for about ten minutes after the watch ends. Cancel a watch to stop it early and erase its result.
 
@@ -133,11 +169,15 @@ For example, `{"contact":"Alex","text":"The train is late."}` prepares an unsent
 
 ### SMS receipts and follow-ups
 
-If the user also asks to wait, include `watch_for_reply: true` in that single `send_sms` call. When the Mac confirms the outgoing SMS, the result includes its `message_id` and a five-minute watch starts from that ID. Use the returned `watch_id` for checks or notification registration. A watch setup error leaves the send outcome intact. Never send the text again to create a watch.
+`send_sms` is asynchronous. A `queued` receipt means the relay admitted the single attempt. Keep `correlation_id`, which is the original `draft_id`. Even if the first response is lost, use that same ID with `check_sms_send`. Never repeat the send to get a receipt.
 
-The `correlation_id` is the original single-use `draft_id`. If the call times out, you already have that ID. For an uncertain or unverified submission, call the read-only `check_sms_send` with only `correlation_id`. It checks that attempt’s destination, time window and exact text against Messages without returning the text or reading the conversation into chat. When the result becomes `sent`, use `message_id` as `after_id` with `service: "sms"` for any requested watch that did not start earlier.
+```json
+{"correlation_id":"12345678-1234-4234-9234-123456789abc"}
+```
 
-The Mac retains up to 128 recent receipt records in memory for 15 minutes, including the destination and a digest of the text. Restarting the bridge clears these records. A later send to the same number starts a separate range of possible message IDs.
+This read-only call returns the saved status. The Mac checks for a new outgoing SMS matching the destination, time window and exact text. The relay schedules further checks for unresolved attempts while the receipt is valid. A confirmed result includes `message_id` and `verified_at`. Compare `queued_at` and `last_checked_at` for delays. Receipts expire 15 minutes after admission. If no proof remains, check Messages manually.
+
+If the user wants a single five-minute watch, include `watch_for_reply: true` on the original `send_sms` call. The receipt starts with `watch_status: "awaiting_verification"`. After verification, the relay starts the watch from that exact outgoing ID, including replies already synced after it. Look up `watch_id` and `watch_expires_at` on the receipt and use `check_reply` or register `reply.received`. A temporary watch error leaves `sent` intact. The relay retries watch setup while the receipt is active. For an ongoing [conversation subscription](#monitoring-an-ongoing-conversation), keep the existing subscription across sends and omit the extra watch.
 
 ## Send outcomes
 
@@ -145,6 +185,7 @@ The conversational review is an instruction to ChatGPT. The bridge has no transc
 
 | Outcome | Meaning |
 | --- | --- |
+| `queued` | SMS admitted for one attempt. Check the receipt for the result. |
 | `sent` | Messages marked the matching outgoing SMS or attachment as sent. Delivery is unknown. |
 | `failed` | Messages recorded a failure for the matching SMS or file. |
 | `unverified` | Recheck an SMS by correlation ID. For attachments, check Messages manually. |
@@ -153,6 +194,6 @@ The conversational review is an instruction to ChatGPT. The bridge has no transc
 | `blocked` | The bridge declined the submission. Verify the destination and settings. |
 | `uncertain` or timeout | The send may have occurred. Use `check_sms_send` for an SMS. Otherwise check Messages manually. |
 
-The SMS check waits briefly for a matching record. Delayed or ambiguous evidence can produce `unverified`. The relay also returns `unverified` if an older app acknowledges an SMS request without checking the record. Never retry automatically or switch services.
+A delayed or ambiguous record can leave an SMS `unverified`. The relay can recheck the same attempt without resending. Never retry automatically or switch services.
 
 Reactions stay manual. The bridge does not attempt to select a message bubble through the user interface.

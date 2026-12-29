@@ -14,6 +14,7 @@ const sql = new DatabaseSync(':memory:')
 sql.exec(readFileSync(new URL('drizzle/0000_bridge.sql', import.meta.url), 'utf8'))
 sql.exec(readFileSync(new URL('drizzle/0001_watches.sql', import.meta.url), 'utf8'))
 sql.exec(readFileSync(new URL('drizzle/0002_registration.sql', import.meta.url), 'utf8'))
+sql.exec(readFileSync(new URL('drizzle/0003_conversations.sql', import.meta.url), 'utf8'))
 const mailbox = () => sql.prepare('SELECT * FROM bridge_mailbox').get()
 const owner = 'fixture-owner-091'
 const device = randomUUID()
@@ -371,13 +372,26 @@ const callInbox = (op, args, viewer = owner, settings = sending) =>
   op === 'conversations'
     ? call('recent_messages', { view: 'conversations', ...args }, viewer, settings)
     : call(publicNames[op] ?? smsNames[op], args, viewer, settings)
+const writes = new Set(['prepare_imessage', 'send_imessage', 'prepare_attachment', 'send_attachment'])
+const withoutSMS = (tool) => !Object.values(smsNames).includes(tool.name)
+const withSMS = (tool) => !withoutSMS(tool)
+const conversationTools = ['subscribe_conversation', 'pending_replies', 'acknowledge_replies', 'unsubscribe_conversation']
 const catalog = await rpc('tools/list', {}, '', sending, installed)
-assert.deepEqual(catalog.tools.map((t) => t.name).sort(), Object.values(publicNames).sort())
+assert.deepEqual(catalog.tools.map((t) => t.name).sort(), [...Object.values(publicNames), ...conversationTools].sort())
 for (const op of Object.keys(publicNames))
   error(await call(op, {}, owner, sending), 'invalid_or_disabled_operation')
 error(await call('conversations', {}, owner, sending), 'invalid_or_disabled_operation')
 for (const t of catalog.tools) {
   assert.equal(t.outputSchema.properties.data.type, 'object')
+  if (conversationTools.includes(t.name)) {
+    assert.equal(t.annotations.readOnlyHint, t.name === 'pending_replies')
+    assert.equal(t.annotations.destructiveHint, t.name === 'unsubscribe_conversation')
+    assert.equal(t.inputSchema.additionalProperties, false)
+    assert.deepEqual(t.inputSchema.required, t.name === 'acknowledge_replies' ? ['chat_id', 'cursor'] : ['chat_id'])
+    assert.deepEqual(t.inputSchema.properties.service.enum, ['imessage', 'sms'])
+    assert.equal(t.inputSchema.properties.chat_id.minimum, 1)
+    continue
+  }
   if (t.name === 'check_reply' || t.name === 'cancel_reply') {
     assert.equal(t.annotations.readOnlyHint, t.name === 'check_reply')
     assert.deepEqual(t.inputSchema.required, ['watch_id'])
@@ -484,7 +498,7 @@ for (const t of catalog.tools) {
 }
 assert.deepEqual((await rpc('initialize', {}, '', sending)).serverInfo, {
   name: 'imessage',
-  version: '3.3.0',
+  version: '3.4.0',
 })
 assert.deepEqual((await rpc('server/discover', {}, '', sending)).capabilities, { tools: {}, events: {} })
 assert.deepEqual(await rpc('ping', {}, '', sending), {})
@@ -644,7 +658,6 @@ async function inboxResponse(op, args, fields, settings = sending) {
   const before = jobCount()
   const base = isScoped(op, args) ? scopedDefaults : defaults[op]
   const expected = base ? { ...base, ...args } : { ...args }
-  if (op === 'submit_sms') delete expected.watch_for_reply
   if (op === 'recent') delete expected.view
   asleep = async () => {
     const row = mailbox()
@@ -709,7 +722,7 @@ for (const payload of ['{', 'x'.repeat(16385)]) {
 
 for (const flag of [undefined, null, 1, true, 'yes', 'true', '0', ' 1']) {
   const restricted = { BRIDGE_ALLOW_SEND: flag }
-  assert.deepEqual((await rpc('tools/list', {}, '', restricted)).tools, catalog.tools.slice(0, 10))
+  assert.deepEqual((await rpc('tools/list', {}, '', restricted)).tools, catalog.tools.filter((t) => !writes.has(t.name)))
   error(await call('prepare_imessage', proposal, owner, restricted), 'invalid_or_disabled_operation')
   error(await call('send_imessage', submission, owner, restricted), 'invalid_or_disabled_operation')
 }
@@ -853,13 +866,13 @@ const smsOperations = [
   ['submit_sms', smsSubmission],
 ]
 const smsCatalog = await rpc('tools/list', {}, '', smsSettings, installed)
-assert.deepEqual(smsCatalog.tools.slice(0, 14), catalog.tools)
+assert.deepEqual(smsCatalog.tools.filter(withoutSMS), catalog.tools)
 assert.deepEqual(
-  smsCatalog.tools.slice(14).map((t) => t.name),
+  smsCatalog.tools.filter(withSMS).map((t) => t.name),
   Object.values(smsNames),
 )
 assert.ok(!JSON.stringify(smsCatalog).includes(code))
-for (const t of smsCatalog.tools.slice(14)) {
+for (const t of smsCatalog.tools.filter(withSMS)) {
   if (t.name === 'check_sms_send') {
     assert.equal(t.annotations.readOnlyHint, true)
     assert.deepEqual(t.inputSchema.required, ['correlation_id'])
@@ -913,7 +926,7 @@ for (const value of malformedCodes) {
 }
 for (const value of [undefined, 1, '0', 'true']) {
   const config = { ...smsSettings, BRIDGE_ALLOW_SEND: value }
-  assert.deepEqual((await rpc('tools/list', {}, '', config)).tools, catalog.tools.slice(0, 10))
+  assert.deepEqual((await rpc('tools/list', {}, '', config)).tools, catalog.tools.filter((t) => !writes.has(t.name)))
   for (const [op, args] of smsOperations)
     error(await callInbox(op, args, owner, config), 'invalid_or_disabled_operation')
 }
@@ -954,7 +967,50 @@ for (const [op, args] of [
 assert.equal(jobCount(), beforeSMS)
 
 const smsDraft = (fields) => inboxResponse('sms_draft', smsProposal, fields, smsSettings)
-const smsSubmit = (fields) => inboxResponse('submit_sms', smsSubmission, fields, smsSettings)
+// Async SMS must return before the device starts its next poll. Route the
+// encrypted assignment and its eventual receipt through the real Worker.
+async function submitReceipt(args, fields, settings) {
+  const before = jobCount(), queued_at = time
+  const { watch_for_reply, ...expected } = args
+  const correlation_id = args.draft_id
+  const queued = success(await callInbox('submit_sms', args, owner, settings))
+  const base = { correlation_id, queued_at, expires_at: queued_at + 900000 }
+  assert.deepEqual(queued, { source: 'SMS', data: { ...base, status: 'queued', check_with: 'check_sms_send',
+    ...(watch_for_reply && { watch_status: 'awaiting_verification' }) } })
+  assert.equal(time, queued_at)
+  assert.equal(jobCount() - before, 1)
+  assertPrivate()
+  const row = mailbox()
+  assert.equal(row.state, 'queued')
+  const job = open('job', row.packet)
+  assert.deepEqual(job, { ...who, op: 'submit_sms', args: expected, ticket: row.ticket, deadline: row.deadline })
+  const read = async () => success(await callInbox('check_sms_send', { correlation_id }, owner, settings))
+  assert.deepEqual(await read(), queued)
+  time++
+  const proof = inboxPollPacket()
+  const response = await poll(proof, undefined, settings)
+  assert.equal(response.status, 200)
+  assert.deepEqual(open('assignment', await response.text()), {
+    ...who, challenge: open('poll', proof).challenge, packet: row.packet,
+  })
+  assert.equal(mailbox().state, 'claimed')
+  assert.equal(mailbox().packet, '')
+  const packet = seal('result', answer(job, fields))
+  await check(request('/bridge/result', packet, undefined, settings), 204)
+  assert.equal(mailbox(), undefined)
+  await check(request('/bridge/result', packet, undefined, settings), 409)
+  const receipt = await read()
+  assert.equal(receipt.source, 'SMS')
+  assert.equal(jobCount() - before, 1)
+  const { status, ...details } = receipt.data
+  const metadata = { ...base, last_checked_at: time }
+  for (const [field, value] of Object.entries(metadata)) {
+    assert.equal(details[field], value)
+    delete details[field]
+  }
+  return { status, ...details }
+}
+const smsSubmit = (fields) => submitReceipt({ ...smsSubmission, draft_id: randomUUID() }, fields, smsSettings)
 assert.deepEqual(success(await smsDraft({ data: smsPrepared })), { source: 'SMS', data: smsPrepared })
 for (const data of [
   prepared,
@@ -979,37 +1035,35 @@ for (const errorCode of [
   'draft_unavailable',
 ]) {
   error(await smsDraft({ error: errorCode }), errorCode)
-  error(await smsSubmit({ error: errorCode }), errorCode)
+  assert.deepEqual(await smsSubmit({ error: errorCode }), { status: 'blocked', reason: errorCode })
 }
 error(await smsDraft({ error: 'messages_automation_unavailable' }), 'messages_automation_unavailable')
 error(
   await inboxResponse('draft', proposal, { error: 'sms_route_unavailable' }, smsSettings),
   'messages_unavailable',
 )
-function smsOutcome(res, correlation_id, status, extra = {}) {
-  const check = ['unverified', 'uncertain'].includes(status) ? { check_with: 'check_sms_send' } : {}
-  assert.deepEqual(success(res), { source: 'SMS', data: { status, correlation_id, ...check, ...extra } })
-}
-async function checkSMSOutcomes(tools, correlation, submit) {
+async function checkSMSOutcomes(tools, submit) {
   const tool = tools.find((t) => t.name === 'send_sms')
+  assert.match(tool.description, /queued/)
+  assert.match(tool.description, /check_sms_send/)
   assert.match(tool.description, /Only sent means Messages marked this exact new SMS as sent/)
   assert.match(tool.description, /Never claim delivery/)
   assert.match(tool.description, /unverified, uncertain or timeout, say sending is unconfirmed/)
-  for (const status of ['sent', 'failed', 'unverified', 'blocked', 'uncertain'])
-    smsOutcome(await submit({ data: { status } }), correlation, status)
-  smsOutcome(await submit({ data: { status: 'sent', message_id: 99 } }), correlation, 'sent', { message_id: 99 })
-  smsOutcome(await submit({ data: { status: 'submitted' } }), correlation, 'unverified')
-  for (const status of ['delivered', 'Sent', 'pending', true, null, {}])
-    smsOutcome(await submit({ data: { status } }), correlation, 'uncertain')
+  const uncertain = { status: 'uncertain', check_with: 'check_sms_send' }
+  const unverified = { status: 'unverified', check_with: 'check_sms_send' }
+  for (const status of ['failed', 'blocked'])
+    assert.deepEqual(await submit({ data: { status } }), { status })
+  const sent = { status: 'sent', message_id: 99 }
+  assert.deepEqual(await submit({ data: sent }), { ...sent, verified_at: time })
+  for (const status of ['submitted', 'unverified'])
+    assert.deepEqual(await submit({ data: { status } }), unverified)
+  for (const status of ['sent', 'uncertain', 'delivered', 'Sent', 'pending', true, null, {}])
+    assert.deepEqual(await submit({ data: { status } }), uncertain)
   for (const status of ['submitted', 'sent', 'failed'])
-    smsOutcome(await submit({ data: { status, short_code: code } }), correlation, 'uncertain')
+    assert.deepEqual(await submit({ data: { status, short_code: code } }), uncertain)
+  assert.deepEqual(await submit({ error: 'private_error' }), uncertain)
 }
-await checkSMSOutcomes(smsCatalog.tools, smsSubmission.draft_id, smsSubmit)
-smsOutcome(await smsSubmit({ error: 'private_error' }), smsSubmission.draft_id, 'uncertain')
-const beforeSMSTimeout = jobCount()
-smsOutcome(await callInbox('submit_sms', smsSubmission, owner, smsSettings), smsSubmission.draft_id, 'uncertain')
-assert.equal(jobCount(), beforeSMSTimeout + 1)
-assert.equal(mailbox(), undefined)
+await checkSMSOutcomes(smsCatalog.tools, smsSubmit)
 console.log(
   'PASS opt-in SMS, one exact short code, separate routes, exact readback instructions and no retries',
 )
@@ -1026,11 +1080,11 @@ const phoneOperations = [
   ['submit_sms', phoneSubmission],
 ]
 const generalCatalog = await rpc('tools/list', {}, '', generalSMS, installed)
-assert.deepEqual(generalCatalog.tools.slice(0, 14), catalog.tools)
+assert.deepEqual(generalCatalog.tools.filter(withoutSMS), catalog.tools)
 assert.deepEqual((await rpc('tools/list', {}, '', { ...generalSMS, BRIDGE_SMS_SHORT_CODE: 'off' }, installed)).tools, generalCatalog.tools)
 assert.deepEqual((await rpc('tools/list', {}, '', { ...sending, BRIDGE_SMS_SHORT_CODE: 'off' }, installed)).tools, catalog.tools)
-assert.deepEqual(generalCatalog.tools.slice(14).map((t) => t.name), Object.values(smsNames))
-for (const t of generalCatalog.tools.slice(14)) {
+assert.deepEqual(generalCatalog.tools.filter(withSMS).map((t) => t.name), Object.values(smsNames))
+for (const t of generalCatalog.tools.filter(withSMS)) {
   if (t.name === 'check_sms_send') {
     assert.equal(t.annotations.readOnlyHint, true)
     assert.deepEqual(t.inputSchema.required, ['correlation_id'])
@@ -1132,10 +1186,8 @@ for (const destination of [
   const sendArgs = { ...args, draft_id: randomUUID() }
   const data = { ...sendArgs, expires_at: time + 180000 }
   assert.deepEqual(success(await generalDraft(args, data)), { source: 'SMS', data })
-  assert.deepEqual(
-    success(await inboxResponse('submit_sms', sendArgs, { data: { status: 'submitted' } }, generalSMS)),
-    { source: 'SMS', data: { status: 'unverified', correlation_id: sendArgs.draft_id, check_with: 'check_sms_send' } },
-  )
+  assert.deepEqual(await submitReceipt(sendArgs, { data: { status: 'submitted' } }, generalSMS),
+    { status: 'unverified', check_with: 'check_sms_send' })
 }
 for (const contact of ['  Zoë ', '李明', 'Jo-Anne D’Angelo']) {
   const confirmation_name = contact.trim() + ' Kim'
@@ -1164,35 +1216,54 @@ error(await generalDraft(phoneProposal, { ...phonePrepared, recipient: '+1202555
 error(await generalDraft(smsProposal, phonePrepared), 'messages_unavailable')
 error(await generalDraft(smsProposal, { ...smsPrepared, short_code: '55502' }), 'messages_unavailable')
 error(await inboxResponse('draft', proposal, { data: phonePrepared }, generalSMS), 'messages_unavailable')
-await checkSMSOutcomes(generalCatalog.tools, phoneSubmission.draft_id, (fields) =>
-  inboxResponse('submit_sms', phoneSubmission, fields, generalSMS),
+await checkSMSOutcomes(generalCatalog.tools, (fields) =>
+  submitReceipt({ ...phoneSubmission, draft_id: randomUUID() }, fields, generalSMS),
 )
-const beforePhoneTimeout = jobCount()
-smsOutcome(await callInbox('submit_sms', phoneSubmission, owner, generalSMS), phoneSubmission.draft_id, 'uncertain')
-assert.equal(jobCount(), beforePhoneTimeout + 1)
-assert.equal(mailbox(), undefined)
 console.log('PASS SMS by name, exact number or short code, exclusive configuration and validated replies')
 
 {
   const correlation_id = phoneSubmission.draft_id
   const query = { correlation_id }
-  const send = (data) => inboxResponse('submit_sms', { ...phoneSubmission, watch_for_reply: true }, { data }, generalSMS)
+  // Isolate the next verification from intentionally unresolved earlier fixtures.
+  sql.exec('DELETE FROM sms_receipts')
+  const send = (data) => submitReceipt({ ...phoneSubmission, watch_for_reply: true }, { data }, generalSMS)
   for (const watch_for_reply of [1, 'true', null])
     error(await callInbox('submit_sms', { ...phoneSubmission, watch_for_reply }, owner, generalSMS), 'invalid_or_disabled_operation')
   for (const args of [{}, { correlation_id: 'not-an-id' }, { ...query, text: exampleText }])
     error(await callInbox('check_sms_send', args, owner, generalSMS), 'invalid_or_disabled_operation')
   error(await callInbox('check_sms_send', query, 'wrong-owner', generalSMS), 'owner_required')
   error(await callInbox('check_sms_send', query, owner, sending), 'invalid_or_disabled_operation')
-  const recheck = (data) => inboxResponse('check_sms_send', query, { data }, generalSMS)
+  // Devices with no server receipt still accept the read-only status check.
+  const legacy = (data) => inboxResponse('check_sms_send', query, { data }, generalSMS)
   for (const data of [{ status: 'sent' }, { status: 'sent', message_id: -1 }, { status: 'unverified', message_id: 99 },
     { status: 'sent', message_id: 99, text: exampleText }, { status: 'delivered' }])
-    error(await recheck(data), 'messages_unavailable')
+    error(await legacy(data), 'messages_unavailable')
   for (const status of ['unverified', 'unknown', 'failed'])
-    assert.deepEqual(success(await recheck({ status })), { source: 'SMS', data: { status, correlation_id } })
-  smsOutcome(await send({ status: 'unverified' }), correlation_id, 'unverified', { watch_status: 'not_started' })
-  const receipt = { status: 'sent', message_id: 99 }
-  assert.deepEqual(success(await recheck(receipt)), { source: 'SMS', data: { ...receipt, correlation_id } })
-  const { data } = success(await send(receipt))
+    assert.deepEqual(success(await legacy({ status })), { source: 'SMS', data: { status, correlation_id } })
+  assert.deepEqual(await send({ status: 'unverified' }), {
+    status: 'unverified', watch_status: 'awaiting_verification', check_with: 'check_sms_send',
+  })
+  const beforeCheck = jobCount()
+  const receipt = async () => success(await callInbox('check_sms_send', query, owner, generalSMS)).data
+  assert.equal((await receipt()).status, 'unverified')
+  time += 1000
+  const response = await poll(inboxPollPacket(), undefined, generalSMS)
+  assert.equal(response.status, 200)
+  const job = open('job', open('assignment', await response.text()).packet)
+  assert.equal(job.op, 'check_sms_send')
+  assert.deepEqual(job.args, query)
+  assert.equal(mailbox(), undefined)
+  const verify = (data) => request('/bridge/result', seal('result', answer(job, { data })), undefined, generalSMS)
+  for (const data of [{ status: 'sent' }, { status: 'sent', message_id: -1 }, { status: 'unverified', message_id: 99 },
+    { status: 'sent', message_id: 99, text: exampleText }, { status: 'delivered' }]) {
+    await check(verify(data), 409)
+    assert.equal((await receipt()).status, 'unverified')
+  }
+  await check(verify({ status: 'sent', message_id: 99 }), 204)
+  const data = await receipt()
+  assert.equal(data.status, 'sent')
+  assert.equal(data.verified_at, time)
+  assert.equal(jobCount(), beforeCheck)
   assert.equal(data.watch_status, 'pending')
   assert.equal(data.message_id, 99)
   assert.equal(data.correlation_id, correlation_id)
@@ -1203,8 +1274,38 @@ console.log('PASS SMS by name, exact number or short code, exclusive configurati
   assert.equal(pinned.data.service, 'sms')
   assert.ok(!JSON.stringify(pinned).includes(exampleRecipient))
   assert.equal(success(await call('cancel_reply', { watch_id: data.watch_id })).data.status, 'cancelled')
+  assert.equal((await receipt()).watch_status, 'cancelled')
+  const duplicate = success(await callInbox('submit_sms', { ...phoneSubmission, watch_for_reply: true }, owner, generalSMS))
+  assert.deepEqual(duplicate.data, await receipt())
+  assert.equal(jobCount(), beforeCheck)
   console.log('PASS isolated SMS correlation, late confirmation and optional single-send watch')
 }
+
+// An unclaimed SMS expires without reaching the Mac. A retried tool call
+// returns the original receipt. Only a read-only recheck can follow timeout.
+for (const [submission, settings] of [[smsSubmission, smsSettings], [phoneSubmission, generalSMS]]) {
+  const args = { ...submission, draft_id: randomUUID() }
+  const correlation_id = args.draft_id
+  const before = jobCount()
+  const submitOnce = async () => success(await callInbox('submit_sms', args, owner, settings)).data
+  const queued = await submitOnce()
+  assert.equal(queued.status, 'queued')
+  assert.deepEqual(await submitOnce(), queued)
+  time = mailbox().deadline
+  assert.deepEqual(await submitOnce(), { ...queued, status: 'uncertain' })
+  const response = await poll(inboxPollPacket(), undefined, settings)
+  assert.equal(response.status, 200)
+  const job = open('job', open('assignment', await response.text()).packet)
+  assert.equal(job.op, 'check_sms_send')
+  assert.deepEqual(job.args, { correlation_id })
+  assert.equal(mailbox(), undefined)
+  await check(request('/bridge/result', seal('result', answer(job, { data: { status: 'failed' } })), undefined, settings), 204)
+  const receipt = success(await callInbox('check_sms_send', { correlation_id }, owner, settings))
+  assert.equal(receipt.data.status, 'failed')
+  assert.deepEqual(await submitOnce(), receipt.data)
+  assert.equal(jobCount(), before + 1)
+}
+console.log('PASS duplicate submissions reuse receipts before and after timeout with no send retry')
 
 // Reads work with sending disabled. Explicit service selectors reach the
 // device unchanged. Default iMessage jobs retain their original wire shape.
@@ -1973,8 +2074,8 @@ console.log('PASS scoped attachments, encrypted multi-part transfer, verified fi
   assert.ok(watchRow(firstWatch.watch_id).due > time)
   time += 2000
   const later = [
-    { ...carrierReply.messages[0], id: 102, text: '[no displayable text]', text_status: 'parse_error' },
-    { ...carrierReply.messages[0], id: 103, text: 'Second question' },
+    { ...carrierReply.messages[0], id: 102, sent_at: '2024-01-31T12:00:00Z', text: '[no displayable text]', text_status: 'parse_error' },
+    { ...carrierReply.messages[0], id: 103, sent_at: '2024-01-30T12:00:00Z', text: 'Second question' },
   ]
   const tail = await snapshot({ after_id: 101, service: 'sms', chat_id: 7 })
   await tail({ data: { anchor_id: 101, messages: later, truncated: false } })
@@ -1996,6 +2097,7 @@ console.log('PASS scoped attachments, encrypted multi-part transfer, verified fi
   for (const data of [
     { ...replyPage, anchor_id: 100 }, { ...replyPage, extra: 'ignored' }, carrierReply,
     { ...replyPage, messages: [incomingRow, incomingRow] },
+    { ...replyPage, messages: [incomingRow, { ...incomingRow, id: 100 }] },
     { ...replyPage, messages: [incomingRow, { ...incomingRow, id: 102, chat_id: 8 }] },
     { ...replyPage, messages: [{ ...incomingRow, text_status: 'sensitive_redaction' }] },
     { ...replyPage, messages: [{ ...incomingRow, text_status: 'bad' }] },

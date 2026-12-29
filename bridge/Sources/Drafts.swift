@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 // Only the single authenticated inbox loop owns this store. A restart destroys
@@ -80,6 +81,91 @@ final class DraftBook {
     }
     private var smsAttempts: [String: SMSAttempt] = [:]
     private static let maximumID = 9_007_199_254_740_991
+    private static let receiptLifetime: Int64 = 900_000
+    private static let receiptLimit = 128
+    private let receiptCache: ReceiptCache?
+
+    // Short-lived read-only evidence survives a login service restart. The
+    // local packet is authenticated for this enrollment and cannot be used
+    // as a job. It contains no message text, draft or approval to replay.
+    private struct ReceiptCache {
+        let endpoint: Enrollment
+        let path: URL
+        static let kind = "local-sms-receipts-v1"
+
+        init?(endpoint: Enrollment, home: URL) {
+            let folder = home.appendingPathComponent("Library/Caches/local.chatgpt.MessageBridge")
+            let fm = FileManager.default
+            do {
+                try fm.createDirectory(at: folder, withIntermediateDirectories: true,
+                                       attributes: [.posixPermissions: 0o700])
+                let attrs = try fm.attributesOfItem(atPath: folder.path)
+                guard attrs[.type] as? FileAttributeType == .typeDirectory,
+                    attrs[.ownerAccountID] as? UInt32 == getuid(),
+                    let mode = attrs[.posixPermissions] as? Int, mode & 0o077 == 0
+                else { return nil }
+            } catch { return nil }
+            self.endpoint = endpoint
+            let scope = SHA256.hash(data: Data((endpoint.owner + "/" + endpoint.device).utf8))
+                .map { String(format: "%02x", $0) }.joined()
+            path = folder.appendingPathComponent(scope + ".receipts")
+        }
+
+        func load() -> [String: SMSAttempt] {
+            let fd = Darwin.open(path.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { return [:] }
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? file.close() }
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(),
+                info.st_nlink == 1, (1...65536).contains(info.st_size),
+                let packet = try? file.read(upToCount: 65537), packet.count == info.st_size,
+                let fields = try? endpoint.open(Self.kind, packet),
+                let records = fields["receipts"] as? [String: Object], records.count <= receiptLimit
+            else { return [:] }
+            var restored: [String: SMSAttempt] = [:]
+            for (id, var row) in records {
+                let verified = row.removeValue(forKey: "verified_id")
+                guard UUID(uuidString: id)?.uuidString.lowercased() == id,
+                    let address = row["address"] as? String, allowedSMS(address),
+                    let since = FileContract.number(row["since_ms"], 1...maximumID),
+                    let low = FileContract.number(row["watermark"], 0...(maximumID - 1)),
+                    let high = FileContract.number(row["through_id"] ?? maximumID, low...maximumID),
+                    Set(row.keys).subtracting(["through_id"]) == ["since_ms","watermark","store","address","sha256"],
+                    let store = row["store"] as? String, let digest = row["sha256"] as? String,
+                    [store, digest].allSatisfy({ $0.range(of: #"\A[a-f0-9]{64}\z"#, options: .regularExpression) != nil })
+                else { continue }
+                var attempt = SMSAttempt(query: row, expires: Int64(since) + receiptLifetime)
+                if let verified {
+                    guard low < high, let mid = FileContract.number(verified, (low + 1)...high) else { continue }
+                    attempt.verifiedID = mid
+                }
+                restored[id] = attempt
+            }
+            return restored
+        }
+
+        func save(_ attempts: [String: SMSAttempt]) {
+            if attempts.isEmpty {
+                _ = unlink(path.path)
+                return
+            }
+            let records = attempts.mapValues { attempt in
+                var row = attempt.query
+                if let mid = attempt.verifiedID { row["verified_id"] = mid }
+                return row
+            }
+            do {
+                let packet = try endpoint.seal(Self.kind, ["receipts": records])
+                try packet.write(to: path, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+            } catch {
+                // Drop a stale snapshot rather than let its old open-ended
+                // row range absorb later attempts after a restart.
+                _ = unlink(path.path)
+            }
+        }
+    }
     var upload: Upload?
     var pendingFile: PendingFile?
     let fileHome: URL
@@ -97,6 +183,7 @@ final class DraftBook {
         clock: @escaping () -> Int64, lookup: @escaping (Object) throws -> Route,
         lookupSMS: @escaping (Object) throws -> Route = { _ in throw Failure.invalid },
         smsReceipt: @escaping (Object) throws -> Object = { _ in throw Failure.unavailable },
+        smsEnrollment: Enrollment? = nil,
         fileHome: URL = FileManager.default.homeDirectoryForCurrentUser,
         fileRead: @escaping (Object) throws -> Object = { _ in throw Failure.unavailable },
         fileAttempt: @escaping (Route, URL, Int64) throws -> Bool = { _, _, _ in throw Failure.unavailable },
@@ -110,6 +197,9 @@ final class DraftBook {
         self.fileRead = fileRead
         self.fileAttempt = fileAttempt
         self.attempt = attempt
+        receiptCache = smsEnrollment.flatMap { ReceiptCache(endpoint: $0, home: fileHome) }
+        smsAttempts = receiptCache?.load() ?? [:]
+        prune()
     }
     private func fresh() -> String { UUID().uuidString.lowercased() }
     func prune() {
@@ -117,7 +207,9 @@ final class DraftBook {
         if let upload, upload.expires <= t { self.upload = nil }
         if let pendingFile, pendingFile.expires <= t { self.pendingFile = nil }
         drafts = drafts.filter { $0.value.expires > t }
-        smsAttempts = smsAttempts.filter { $0.value.expires > t }
+        let priorCount = smsAttempts.count
+        smsAttempts = smsAttempts.filter { $0.value.expires > t && $0.value.expires - Self.receiptLifetime <= t }
+        if smsAttempts.count != priorCount { receiptCache?.save(smsAttempts) }
     }
 
     // Recipient strings travel only as data. The reviewed projection forbids
@@ -232,7 +324,7 @@ final class DraftBook {
         let expired = ["error": "draft_unavailable"]
         guard Enrollment.validInbox(op, args), now() < deadline else { return invalid }
         if op == "check_sms_send", let id = args["correlation_id"] as? String {
-            return verifySMS(id, deadline: deadline, wait: 750)
+            return verifySMS(id, deadline: deadline)
         }
         if op == "file_draft" {
             drafts.removeAll()
@@ -319,23 +411,25 @@ final class DraftBook {
             && prior.query["store"] as? String == store {
             smsAttempts[key]?.query["through_id"] = watermark
         }
-        if smsAttempts.count >= 128, let oldest = smsAttempts.min(by: { $0.value.expires < $1.value.expires }) {
+        if smsAttempts.count >= Self.receiptLimit, let oldest = smsAttempts.min(by: { $0.value.expires < $1.value.expires }) {
             smsAttempts.removeValue(forKey: oldest.key)
         }
-        smsAttempts[id] = SMSAttempt(query: query, expires: since.int64Value + 900_000)
+        smsAttempts[id] = SMSAttempt(query: query, expires: since.int64Value + Self.receiptLifetime)
+        receiptCache?.save(smsAttempts)
         do {
             guard try attempt(route, text, expires) else {
                 smsAttempts.removeValue(forKey: id)
+                receiptCache?.save(smsAttempts)
                 return ["status": "blocked"]
             }
         } catch {
             // Even a timed-out Apple event can complete. Check the same
             // baseline exactly as for an acknowledgement. Never send again.
         }
-        return verifySMS(id, deadline: deadline, wait: 3500)
+        return verifySMS(id, deadline: deadline)
     }
 
-    private func verifySMS(_ id: String, deadline: Int64, wait: Int64) -> Object {
+    private func verifySMS(_ id: String, deadline: Int64) -> Object {
         guard let record = smsAttempts[id], record.expires > now(),
             let address = record.query["address"] as? String, Self.allowedSMS(address)
         else { return ["status": "unknown"] }
@@ -346,7 +440,9 @@ final class DraftBook {
         guard budget >= 0, let low = FileContract.number(record.query["watermark"], 0...(Self.maximumID - 1)),
             low < high else { return uncertain }
         var query = record.query
-        query["wait_ms"] = min(wait, budget)
+        // One fresh snapshot now. Rechecks run as separate read-only jobs
+        // so delayed carrier state never holds up a pending reply or send.
+        query["wait_ms"] = Int64(0)
         guard let proof = try? smsReceipt(query), let result = proof["status"] as? String
         else { return uncertain }
         if result == "failed" && proof.count == 1 { return ["status": "failed"] }
@@ -356,6 +452,7 @@ final class DraftBook {
         // A successful proof remains specific to its original row even when
         // other sends or database deletions follow. It says nothing about delivery.
         smsAttempts[id]?.verifiedID = mid
+        receiptCache?.save(smsAttempts)
         return ["status": "sent", "message_id": mid]
     }
 }
