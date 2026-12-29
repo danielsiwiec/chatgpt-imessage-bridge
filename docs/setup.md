@@ -23,7 +23,7 @@ npm test
 npm run build
 ```
 
-4. Publish the Worker from `dist/server/index.js` with the hosting manifest and the D1 migration in `dist/drizzle/`. Confirm the migration created `bridge_mailbox` and `bridge_poll_guard` on the `DB` binding. Sites supplies the authentication layer and creates the private plugin from the MCP capability.
+4. Publish the Worker from `dist/server/index.js` with the hosting manifest and all D1 migrations in `dist/drizzle/`. Confirm the `DB` binding has `bridge_mailbox`, `bridge_poll_guard`, `bridge_watches` and `reply_subscriptions`. Sites supplies the authentication layer and creates the private plugin from the MCP capability.
 5. Leave the relay secrets unset for this first publication. Sign in as the owner and visit `/setup` on the published origin. Save the returned `owner` value privately. It is scoped to this Site. The unconfigured relay advertises no tools. If the route is unavailable, check the audience and login before proceeding.
 
 ## 3. Pair the relay and Mac
@@ -120,12 +120,15 @@ In a fresh chat, ask ChatGPT to [prepare an SMS](tools.md#reviewing-an-sms) and 
 ## Troubleshooting
 
 - **No tools** — Verify both runtime secrets, `DB`, the migration, private access and the `mcp` capability. Republish after configuration changes.
+- **Missing reply notifications** — Check the [registration outcome](tools.md#if-notification-setup-fails). The relay accepts callbacks only on the exact HTTPS origins `chatgpt.com` and `api.openai.com`. Never paste a callback URL or signing secret into a chat or issue.
 - **Messages unavailable** — Check `./scripts/bridge status`, the active desktop account, network, clock and exact Site origin. Only one request can be active at a time. Repeat a read after the previous request ends.
 - **Names missing** — Check the contact in the Mac’s Contacts app and grant full Contacts access. Ambiguous or incomplete matches can remain masked.
 - **Sending blocked** — Check both opt-ins, Messages, Automation and the conversation’s participants. A changed route requires a new draft and review. After a timeout or uncertain outcome, inspect Messages before taking further action.
 
 ## Upgrading to files and reply watches
 
-Update both the signed Mac app and the private relay. Publish the new watches migration alongside the original schema. Keep the existing installation secrets, project and user binding. Full Disk Access is needed for the local attachment directory. Sending uses the existing Messages automation grant and service settings. Start a fresh ChatGPT conversation after tool discovery refreshes.
+If the Mac app already supports reply watches, upgrade the relay alone for registration diagnostics. Include `0002_registration.sql` alongside the earlier migrations. It adds one nullable column to the watch table. Preserve applied migrations, secrets, project and user binding.
+
+For older installations, update both the signed Mac app and the private relay. Full Disk Access is needed for the local attachment directory. Sending uses the existing Messages automation grant and service settings. Start a fresh ChatGPT conversation after tool discovery refreshes.
 
 For a private check, prepare a short text file for your own iMessage address. Verify its name and size and explicitly approve the send. Open the returned message and attachment IDs using `read_attachment`. To test background waiting without sending anything else, start `await_reply` after that message, inspect it with `check_reply` and stop it with `cancel_reply`. Use a chat where you are comfortable sharing any incoming reply with ChatGPT.

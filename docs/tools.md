@@ -41,13 +41,29 @@ Ask “Watch for a reply to my last message to Alex for five minutes. Let me kno
 | `await_reply` | `{"after_id":123,"timeout_seconds":300}` | Return a watch ID immediately. Look for the next incoming message in the same chat and service. |
 | `await_reply` | `{"service":"sms","chat_id":42}` | Use the latest outgoing SMS/MMS in that conversation when the Mac first checks. |
 | `check_reply` | Supply the returned `watch_id` | Return the current state and the first incoming message when available. |
+| `check_reply` | Supply `watch_id` and `status_only: true` | Return the watch state and latest registration outcome without returning the reply. |
 | `cancel_reply` | Supply the returned `watch_id` | Stop the watch and discard its saved reply. |
 
 Prefer `after_id` to track a specific message. Supply both IDs to require a matching conversation. For grouped previews use the preview message ID. A reply here means the next incoming message in that conversation. It can be from any participant and does not need to quote the original. The Mac checks for replies even when the first response arrived just before registration. Leave it online and signed in.
 
 Up to four watches can run concurrently. The duration is 1–900 seconds with a default of 300. A watch starts as `pending` and ends as `received`, `expired`, `failed` or `cancelled`. An expired watch means the bridge did not observe a reply during its checks. Completed results are available for about ten minutes. To continue after a result, use its message ID as the next cursor.
 
-In eligible ChatGPT sessions, subscribe to [MCP Events](https://developers.openai.com/plugins/build/mcp-events) event `reply.received` with the returned `watch_id`. The notification contains only that ID. Use `check_reply` for the message. Without a working subscription, check manually. An incoming message cannot authorize a send.
+For automatic notifications, use a [ChatGPT session that supports MCP Events](https://developers.openai.com/plugins/build/mcp-events). Subscribe to `reply.received` once with the returned `watch_id` as the only filter. The notification contains only that ID. Use `check_reply` for the message. An incoming message cannot authorize a send.
+
+### If notification setup fails
+
+Check saved tasks before trying again. A watch can receive a message even when ChatGPT fails to save the notification task. Use `check_reply` with the same `watch_id` and `status_only: true` once. The `status` field describes the watch. The `last_registration` field describes the last registration attempt recorded by the relay.
+
+| Last registration | What it tells you |
+| --- | --- |
+| `not_observed` | The relay has no record of an authenticated registration attempt for this watch. Check the client’s event support and the relay’s access logs. |
+| `invalid_url`, `invalid_secret`, `invalid_parameters`, `invalid_lifetime`, `unsupported_cursor` | The relay rejected the callback destination, signing key or subscription parameters. Keep secrets and callback URLs private. |
+| `callback_4xx`, `callback_5xx`, `callback_redirect`, `callback_unreachable`, `timeout`, `challenge_failed` | Callback verification failed. The relay never follows redirects. |
+| `inactive_watch`, `capacity_reached`, `relay_error` | Check the watch lifetime, subscription count or relay health. |
+| `verified` | The relay verified the callback and stored a subscription. Check ChatGPT’s task list separately to confirm the task exists. |
+| `unsubscribed` | The relay subsequently removed a subscription at the client’s request. |
+
+If no task was saved, check the original watch manually while its result is available. Avoid rapid polling, duplicate watches and automatic retries. Each watch retains one outcome code until the watch is removed.
 
 ## Attachments
 

@@ -64,7 +64,7 @@ You can also [enable SMS sending](docs/setup.md#optional-sms) for saved contacts
 
 - One active macOS user, one private relay and one enrolled Mac. The Mac must be awake, online and logged in.
 - Reads include iMessage and SMS/MMS attachments. [File sends](docs/tools.md#attachments) support one file per draft, up to 8 MiB for iMessage or 1 MiB for MMS. Carrier support and lower limits may apply. Plain SMS carries text only.
-- Reply watches run for five minutes by default. Automatic callbacks require a compatible ChatGPT client. Other clients can check or cancel a watch by ID.
+- [Reply watches](docs/tools.md#watching-for-a-reply) run in the background for five minutes by default. Automatic notifications require a saved ChatGPT event task. Check a watch by ID or inspect registration without retrieving its message.
 - Carrier messaging supports one recipient per send. Reactions, edits, deletions and group creation remain manual.
 - macOS 13 is the app’s build target. Messages uses a private database format and macOS updates can affect reading or routing.
 - The default test suite uses synthetic conversations. It builds and verifies a temporary app on macOS without launching it or touching a live inbox.

@@ -13,6 +13,7 @@ if (flag !== undefined && (flag !== '--swift' || !arg))
 const sql = new DatabaseSync(':memory:')
 sql.exec(readFileSync(new URL('drizzle/0000_bridge.sql', import.meta.url), 'utf8'))
 sql.exec(readFileSync(new URL('drizzle/0001_watches.sql', import.meta.url), 'utf8'))
+sql.exec(readFileSync(new URL('drizzle/0002_registration.sql', import.meta.url), 'utf8'))
 const mailbox = () => sql.prepare('SELECT * FROM bridge_mailbox').get()
 const owner = 'fixture-owner-091'
 const device = randomUUID()
@@ -479,7 +480,7 @@ for (const t of catalog.tools) {
 }
 assert.deepEqual((await rpc('initialize', {}, '', sending)).serverInfo, {
   name: 'imessage',
-  version: '3.1.0',
+  version: '3.1.1',
 })
 assert.deepEqual((await rpc('server/discover', {}, '', sending)).capabilities, { tools: {}, events: {} })
 assert.deepEqual(await rpc('ping', {}, '', sending), {})
@@ -1867,6 +1868,10 @@ console.log('PASS scoped attachments, encrypted multi-part transfer, verified fi
   assert.equal(firstWatch.status, 'pending')
   assert.equal(firstWatch.expires_at, time + 300000)
   assert.deepEqual(await statusOf(firstWatch.watch_id), firstWatch)
+  const statusArgs = { watch_id: firstWatch.watch_id, status_only: true }
+  error(await call('check_reply', { ...statusArgs, status_only: 'true' }), 'invalid_or_disabled_operation')
+  error(await call('cancel_reply', statusArgs), 'invalid_or_disabled_operation')
+  assert.deepEqual(success(await call('check_reply', statusArgs)).data, { status: 'pending', last_registration: 'not_observed' })
   assert.equal(jobCount(), beforeWait)
   assert.equal(time, watchStart)
   assert.equal(mailbox(), undefined)
@@ -1887,6 +1892,7 @@ console.log('PASS scoped attachments, encrypted multi-part transfer, verified fi
   const nextSnapshot = await snapshot({ ...anchor, service: 'sms', chat_id: 7 })
   await nextSnapshot({ data: carrierReply })
   const received = success(await call('check_reply', { watch_id: firstWatch.watch_id }))
+  assert.deepEqual(success(await call('check_reply', statusArgs)).data, { status: 'received', last_registration: 'not_observed' })
   assert.equal(received.source, 'SMS')
   assert.equal(received.data.status, 'received')
   assert.deepEqual(received.data.messages, carrierReply.messages)

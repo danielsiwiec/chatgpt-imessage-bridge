@@ -44,10 +44,11 @@ async function fakeFetch(url, options) {
   if (mode === 'offline') throw Error('unreachable')
   return Response.json({ challenge: event.challenge }, { status: mode })
 }
-function runtime() {
+function runtime({ realWatches = false } = {}) {
   const js = source.replace('export function createRelay', 'function createRelay')
     .replace('export default createRelay()', '')
-  return runInNewContext(js + '\nwatchStatus = mockWatch; ({eventRPC,processEvents,createRelay})', {
+  const setup = realWatches ? '' : 'watchStatus = mockWatch;'
+  return runInNewContext(js + '\n' + setup + '({eventRPC,processEvents,createRelay,config,seal,open})', {
     Response, Request, URL, Headers, TextEncoder, TextDecoder, AbortController, crypto,
     btoa, atob, fetch: fakeFetch, setTimeout: (f) => setTimeout(f, 50), clearTimeout,
     mockWatch: async (_env, id) => id === watch_id ? watch : null,
@@ -173,3 +174,132 @@ for (const kind of ['expired', 'cancelled', 'failed', 'tampered', 'revoked', 'un
 }
 assert.equal(sent.length, attempts.length)
 console.log('PASS scoped reply events, signed challenge, rotation, encrypted state, callback safety, retries and cancellation')
+
+// Exercise the actual MCP transport, owner checks, encrypted watch, device
+// poll and callback dispatch. Only outbound HTTP is replaced in this fixture.
+{
+  const real = runtime({ realWatches: true })
+  const relay = real.createRelay({ now, sleep: async (ms) => { t += ms } })
+  const request = (path, body, headers = {}) => relay.fetch(
+    new Request('https://fixture.invalid' + path, { method: 'POST', headers, body }), env,
+  )
+  const _meta = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' }
+  const post = (method, params, viewer = owner) => request('/mcp', JSON.stringify({
+    jsonrpc: '2.0', id: 'fixture', method, params,
+  }), { 'Content-Type': 'application/json', ...(viewer && { 'oai-authenticated-user-id': viewer }) })
+  async function mcp(method, params = {}) {
+    const res = await post(method, params)
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.id, 'fixture')
+    if (body.result && (method === 'server/discover' || params._meta))
+      assert.equal(body.result.resultType, 'complete')
+    return body
+  }
+  async function tool(name, args) {
+    const { result } = await mcp('tools/call', { name, arguments: args, _meta })
+    assert.equal(result.isError, false)
+    const payload = JSON.parse(result.content[0].text)
+    if (args.status_only) assert.deepEqual(Object.keys(payload), ['data'])
+    else assert.equal(payload.source, 'SMS')
+    return payload.data
+  }
+  const discovery = (await mcp('server/discover')).result
+  assert.ok(discovery.supportedVersions.includes(_meta['io.modelcontextprotocol/protocolVersion']))
+  assert.deepEqual(discovery.capabilities.events, {})
+  assert.deepEqual((await mcp('events/list', { _meta })).result.events, [schema])
+  const selector = { chat_id: 7, service: 'sms' }
+  const started = await tool('await_reply', selector)
+  const args = { watch_id: started.watch_id }
+  const event = { ...params, arguments: args, _meta }
+  const register = (override = {}) =>
+    mcp('events/subscribe', { ...event, delivery: { ...delivery, ...override } })
+  const unregister = () =>
+    mcp('events/unsubscribe', { ...event, delivery: { mode: 'webhook', url: callback } })
+  async function diagnostic(last, status = 'pending') {
+    const data = await tool('check_reply', { ...args, status_only: true })
+    assert.deepEqual(data, { status, last_registration: last })
+  }
+  await diagnostic('not_observed')
+  const before = sent.length
+  for (const viewer of ['', 'different-owner']) {
+    assert.equal((await post('events/subscribe', event, viewer)).status, 403)
+    await diagnostic('not_observed')
+  }
+  // Decoders may silently ignore unused bits or accept mixed alphabets.
+  // Use bytes that force both variant symbols into every encoded test key.
+  const sample = (length) => {
+    const bytes = randomBytes(length)
+    bytes.set([0xfb, 0xff])
+    bytes[length - 1] = 0
+    return bytes.toString('base64')
+  }
+  const full = sample(64)
+  for (const raw of [
+    sample(23), sample(65), full.replace('+', '-'), full.replace('/', '_'),
+    full.slice(0, -1), full.slice(0, -3) + 'B==', full.slice(0, -3) + 'B',
+  ]) {
+    assert.equal((await register({ secret: 'whsec_' + raw })).error.code, -32602)
+    await diagnostic('invalid_secret')
+  }
+  assert.equal((await register({ url: 'https://chatgpt.com.evil.invalid/x' })).error.code, -32015)
+  await diagnostic('invalid_url')
+  assert.equal(sent.length, before)
+  for (const [response, outcome] of [
+    ['bad', 'challenge_failed'], [302, 'callback_redirect'], [403, 'callback_4xx'],
+    [500, 'callback_5xx'], ['offline', 'callback_unreachable'], ['timeout', 'timeout'],
+  ]) {
+    mode = response
+    assert.equal((await register()).error.data.reason, mode === 'timeout' ? 'timeout' : 'challenge_failed')
+    await diagnostic(outcome)
+    assert.equal(rows().length, 0)
+  }
+
+  mode = 200
+  const urlSafe = (s) => s.replaceAll('+', '-').replaceAll('/', '_')
+  const unpadded = (s) => s.replace(/=+$/, '')
+  for (const raw of [sample(24), sample(32), unpadded(full), urlSafe(full), urlSafe(unpadded(sample(32)))]) {
+    const secret = 'whsec_' + raw
+    const { result } = await register({ secret })
+    await diagnostic('verified')
+    const verification = sent.at(-1)
+    assert.match(verification.headers['webhook-id'], /^msg_verification_.+/)
+    verify(verification, result.id, secret)
+    assert.equal((await post('events/unsubscribe', event, 'different-owner')).status, 403)
+    await diagnostic('verified')
+    await unregister()
+    await diagnostic('unsubscribed')
+    assert.equal(rows().length, 0)
+  }
+
+  // A fast reply can already be queued before task registration starts.
+  const c = await real.config(env)
+  const devicePost = async (kind, data) => request('/bridge/' + kind,
+    await real.seal(c.key, kind, { ...c.bind, ...data }))
+  const poll = () => devicePost('poll', { time: ++t, challenge: randomUUID() })
+  const response = await poll()
+  assert.equal(response.status, 200)
+  const assignment = await real.open(c.key, 'assignment', await response.text())
+  const job = await real.open(c.key, 'job', assignment.packet)
+  assert.equal(job.op, 'await_reply')
+  assert.deepEqual({ ...job.args }, { ...selector, wait_ms: 0 })
+  const message = { ...selector, id: 42, from_me: false, sent_at: new Date(t).toISOString(), text: 'private reply' }
+  assert.equal((await devicePost('result', { ticket: job.ticket, deadline: job.deadline,
+    data: { messages: [message], anchor_id: 41, truncated: false },
+  })).status, 204)
+  assert.deepEqual((await tool('check_reply', args)).messages, [message])
+  await diagnostic('unsubscribed', 'received')
+  const { result } = await register()
+  await diagnostic('verified', 'received')
+  const registered = sent.length
+  assert.equal((await poll()).status, 204)
+  assert.equal((await poll()).status, 204)
+  assert.equal(sent.length, registered + 1)
+  const delivered = sent.at(-1)
+  verify(delivered, result.id, delivery.secret)
+  assert.deepEqual(delivered.event, { eventId: delivered.headers['webhook-id'], name: event.name,
+    timestamp: message.sent_at, data: args, cursor: null })
+  await unregister()
+  await diagnostic('unsubscribed', 'received')
+  console.log('PASS MCP registration diagnostics, secret formats and early SMS reply through encrypted device polling')
+}
