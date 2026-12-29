@@ -27,11 +27,27 @@ final class DraftBook {
             var field: String { address.hasPrefix("+") ? "recipient" : "short_code" }
         }
         var sms: SMS?
+        // Part of the route snapshot so a changed contact invalidates a draft.
+        var savedName: String?
+        var confirmationName: String? { sms?.contact?.name ?? savedName }
 
         static func snapshot(
             _ value: Object, for target: Object,
             account: ([String], String) throws -> String
         ) throws -> Route {
+            var value = value
+            var savedName: String?
+            if target.count == 1, target["contact"] is String {
+                if value["resolution"] as? String == "ambiguous" {
+                    try Enrollment.validateResolution(value)
+                    value.removeValue(forKey: "messages")
+                    throw Failure.choices(value)
+                }
+                guard let name = value.removeValue(forKey: "confirmation_name") as? String
+                else { throw Failure.invalid }
+                try Enrollment.validateDisplayName(name)
+                savedName = name
+            }
             guard let peers = value["participants"] as? [String], let guid = value["guid"] as? String
             else { throw Failure.invalid }
             var source: Source?
@@ -45,7 +61,7 @@ final class DraftBook {
                 source = Source(id: number.int64Value, guid: threadGUID)
             }
             try validateTarget(target, peers, guid, source)
-            return Route(participants: peers, guid: guid, account: try account(peers, guid), source: source)
+            return Route(participants: peers, guid: guid, account: try account(peers, guid), source: source, savedName: savedName)
         }
     }
     private struct Draft {
@@ -75,7 +91,7 @@ final class DraftBook {
     private let smsReceipt: (Object) throws -> Object
     private let attempt: (Route, String, Int64) throws -> Bool
 
-    enum Failure: Error { case ambiguous, missing, unavailable, invalid }
+    enum Failure: Error { case ambiguous, choices(Object), missing, unavailable, invalid }
 
     init(
         clock: @escaping () -> Int64, lookup: @escaping (Object) throws -> Route,
@@ -196,6 +212,7 @@ final class DraftBook {
                 guard route.field == "recipient", let card = route.contact,
                     !card.identifier.isEmpty, !card.name.isEmpty
                 else { throw Failure.invalid }
+                try Enrollment.validateDisplayName(card.name)
             } else {
                 guard route.contact == nil, target[route.field] as? String == route.address
                 else { throw Failure.invalid }
@@ -203,7 +220,7 @@ final class DraftBook {
             return r
         }
         let r = try lookup(target)
-        guard r.sms == nil else { throw Failure.invalid }
+        guard r.sms == nil, (target["contact"] != nil) == (r.savedName != nil) else { throw Failure.invalid }
         try Self.validateTarget(target, r.participants, r.guid, r.source)
         guard r.account.range(of: #"\A[A-Za-z0-9._@+-]{1,254}\z"#, options: .regularExpression) != nil
         else { throw Failure.invalid }
@@ -238,11 +255,13 @@ final class DraftBook {
                 let id = fresh()
                 let expiry = now() + 180000
                 drafts[id] = Draft(destination: target, text: body, route: route, expires: expiry)
-                if let sms = route.sms {
-                    return ["draft_id": id, "expires_at": expiry, sms.field: sms.address, "text": body]
-                }
-                return ["draft_id": id, "expires_at": expiry, "recipients": route.participants, "text": body]
-            } catch Failure.ambiguous { return ["error": "ambiguous_recipient"] } catch Failure.missing {
+                var result: Object = ["draft_id": id, "expires_at": expiry, "text": body]
+                if let sms = route.sms { result[sms.field] = sms.address }
+                else { result["recipients"] = route.participants }
+                if let name = route.confirmationName { result["confirmation_name"] = name }
+                return result
+            } catch Failure.choices(let choices) { return choices }
+            catch Failure.ambiguous { return ["error": "ambiguous_recipient"] } catch Failure.missing {
                 return ["error": "recipient_not_found"]
             } catch Failure.unavailable { return ["error": "messages_automation_unavailable"] } catch {
                 return ["error": op == "sms_draft" ? "sms_route_unavailable" : "unverified_route"]

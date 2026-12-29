@@ -82,11 +82,14 @@ function call(name, args, viewer, overrides) {
 }
 function error(result, message) {
   assert.strictEqual(result.isError, true)
+  assert.deepEqual(result.structuredContent, { error: result.content[0].text })
   if (message) assert.equal(result.content[0].text, message)
 }
 function success(result) {
-  assert.ok(!result.isError, result.content[0].text)
-  return JSON.parse(result.content[0].text)
+  assert.ok(!result.isError, result.content[0]?.text)
+  assert.deepEqual(result.content, [])
+  assert.ok(result.structuredContent?.data)
+  return result.structuredContent
 }
 
 // Independent Node AES-GCM implementation of the bridge wire format.
@@ -374,6 +377,7 @@ for (const op of Object.keys(publicNames))
   error(await call(op, {}, owner, sending), 'invalid_or_disabled_operation')
 error(await call('conversations', {}, owner, sending), 'invalid_or_disabled_operation')
 for (const t of catalog.tools) {
+  assert.equal(t.outputSchema.properties.data.type, 'object')
   if (t.name === 'check_reply' || t.name === 'cancel_reply') {
     assert.equal(t.annotations.readOnlyHint, t.name === 'check_reply')
     assert.deepEqual(t.inputSchema.required, ['watch_id'])
@@ -480,7 +484,7 @@ for (const t of catalog.tools) {
 }
 assert.deepEqual((await rpc('initialize', {}, '', sending)).serverInfo, {
   name: 'imessage',
-  version: '3.2.0',
+  version: '3.3.0',
 })
 assert.deepEqual((await rpc('server/discover', {}, '', sending)).capabilities, { tools: {}, events: {} })
 assert.deepEqual(await rpc('ping', {}, '', sending), {})
@@ -748,10 +752,11 @@ for (const args of [
 ])
   error(await callInbox('submit_draft', args), 'invalid_or_disabled_operation')
 assert.equal(jobCount(), noNewJobs)
-for (const contact of [proposal.contact, '   Fixture Person  ', '李明', 'Jo-Anne D’Angelo']) {
-  const result = await inboxResponse('draft', { contact, text: exampleText }, { data: prepared })
+for (const contact of [proposal.contact, 'Gar', '   Fixture Person  ', '李明', 'Jo-Anne D’Angelo']) {
+  const confirmation_name = contact === 'Gar' ? 'Gáry Miller' : contact.trim() + ' Smith'
+  const result = await inboxResponse('draft', { contact, text: exampleText }, { data: { ...prepared, confirmation_name } })
   const draft = success(result).data
-  assert.deepEqual(draft, { ...prepared, confirmation_name: contact.trim() })
+  assert.deepEqual(draft, { ...prepared, confirmation_name })
   const { draft_id, recipients, text } = draft
   assert.deepEqual({ draft_id, recipients, text }, submission)
 }
@@ -776,8 +781,19 @@ for (const data of [
   { ...prepared, recipients: [exampleRecipient, 'z@example.invalid'] },
 ])
   error(await inboxResponse('draft', proposal, { data }), 'messages_unavailable')
-error(await inboxResponse('draft', proposal, { error: 'ambiguous_recipient' }), 'ambiguous_recipient')
-error(await inboxResponse('draft', proposal, { error: 'recipient_not_found' }), 'recipient_not_found')
+// Even while rolling out an updated Mac, never substitute the partial query for a name.
+assert.deepEqual(success(await inboxResponse('draft', proposal, { data: prepared })).data, prepared)
+const choosePerson = { resolution: 'ambiguous', candidates: choices, truncated: false }
+const partialDraft = { contact: 'Fix', text: exampleText }
+assert.deepEqual(success(await inboxResponse('draft', partialDraft, { data: choosePerson })).data, choosePerson)
+for (const data of [
+  { ...choosePerson, draft_id: prepared.draft_id }, { ...choosePerson, messages: [] },
+  { ...choosePerson, candidates: [choices[0], choices[0]] },
+  { ...choosePerson, candidates: [choices[0], { ...choices[1], peer: exampleRecipient }] },
+]) error(await inboxResponse('draft', partialDraft, { data }), 'messages_unavailable')
+for (const [reason, resolution] of [['ambiguous_recipient', 'ambiguous'], ['recipient_not_found', 'not_found']])
+  assert.deepEqual(success(await inboxResponse('draft', proposal, { error: reason })).data,
+    { resolution, candidates: [], truncated: false })
 console.log('PASS names for resolved contacts only, exact recipient routing and intact group membership')
 error(await inboxResponse('draft', proposal, { error: 'scope_disabled' }), 'scope_disabled')
 error(await inboxResponse('submit_draft', submission, { error: 'scope_disabled' }), 'scope_disabled')
@@ -1122,14 +1138,17 @@ for (const destination of [
   )
 }
 for (const contact of ['  Zoë ', '李明', 'Jo-Anne D’Angelo']) {
-  const result = await generalDraft({ contact, text: exampleText }, phonePrepared)
+  const confirmation_name = contact.trim() + ' Kim'
+  const result = await generalDraft({ contact, text: exampleText }, { ...phonePrepared, confirmation_name })
   assert.deepEqual(success(result), {
     source: 'SMS',
-    data: { ...phonePrepared, confirmation_name: contact.trim() },
+    data: { ...phonePrepared, confirmation_name },
   })
 }
-for (const reason of ['ambiguous_recipient', 'recipient_not_found', 'sms_route_unavailable'])
-  error(await inboxResponse('sms_draft', proposal, { error: reason }, generalSMS), reason)
+for (const [reason, resolution] of [['ambiguous_recipient', 'ambiguous'], ['recipient_not_found', 'not_found']])
+  assert.deepEqual(success(await inboxResponse('sms_draft', proposal, { error: reason }, generalSMS)).data,
+    { resolution, candidates: [], truncated: false })
+error(await inboxResponse('sms_draft', proposal, { error: 'sms_route_unavailable' }, generalSMS), 'sms_route_unavailable')
 for (const args of [phoneProposal, proposal]) {
   for (const data of [
     prepared,
@@ -1789,10 +1808,12 @@ assert.equal(jobCount(), beforeFiles)
 
 fileAnswer('file_draft', (args) => {
   assert.deepEqual(args, { ...fileArgs, size: fileText.length, sha256: pending.sha256, offset: 0, upload_id: args.upload_id })
-  return { data: { ...pending, expires_at: time + 180000 } }
+  return { data: { ...pending, confirmation_name: 'Alex Smith', expires_at: time + 180000 } }
 })
 const staged = success(await call('prepare_attachment', fileArgs, owner, sending)).data
-assert.deepEqual(staged, { ...pending, confirmation_name: 'Alex', expires_at: time + 180000 })
+assert.deepEqual(staged, { ...pending, confirmation_name: 'Alex Smith', expires_at: time + 180000 })
+fileAnswer('file_draft', () => ({ data: choosePerson }))
+assert.deepEqual(success(await call('prepare_attachment', { ...fileArgs, contact: 'Fix' }, owner, sending)).data, choosePerson)
 for (const tampered of [{ ...pending, size: 55 }, { ...pending, sha256: '0'.repeat(64) }, { ...pending, path: 'unsafe' }]) {
   fileAnswer('file_draft', () => ({ data: { ...tampered, expires_at: time + 180000 } }))
   error(await call('prepare_attachment', fileArgs, owner, sending), 'attachment_unavailable')
@@ -1809,7 +1830,10 @@ fileAnswer('attachment_chunk', (args) => {
   return { data: part }
 })
 const opened = await call('read_attachment', selector)
-assert.deepEqual(opened.content[1], { type: 'text', text: fileText.toString() })
+assert.equal(opened.structuredContent.data.name, part.name)
+assert.equal(opened.structuredContent.data.untrusted_attachment, true)
+assert.equal(opened.structuredContent.data.data_base64, undefined)
+assert.deepEqual(opened.content[0], { type: 'text', text: fileText.toString() })
 for (const invalid of [{ ...part, size: 1 }, { ...part, offset: 2 }, { ...part, name: '/path' }, { ...part, id: 1 }]) {
   fileAnswer('attachment_chunk', () => ({ data: invalid }))
   error(await call('read_attachment', selector), 'attachment_unavailable')
@@ -1867,7 +1891,7 @@ try {
   })
   serve(0)
   const image = await call('read_attachment', largeSelector)
-  assert.deepEqual(image.content[1], { type: 'image', mimeType: file.mime_type, data: multi.toString('base64') })
+  assert.deepEqual(image.content[0], { type: 'image', mimeType: file.mime_type, data: multi.toString('base64') })
 } finally {
   globalThis.fetch = originalFetch
 }
@@ -2046,7 +2070,7 @@ if (flag === '--swift') {
   asleep = swiftInbox
   const draft = success(await callInbox('draft', proposal)).data
   assert.equal(draft.text, proposal.text)
-  assert.equal(draft.confirmation_name, proposal.contact)
+  assert.equal(draft.confirmation_name, 'Zoë Kim')
   assert.deepEqual(draft.recipients, [exampleRecipient])
   assert.ok(draft.expires_at > time)
   console.log('PASS authenticated Swift draft with fixture-only destination')
@@ -2057,7 +2081,7 @@ if (flag === '--swift') {
     assert.equal(data.text, args.text)
     assert.equal(data.short_code, args.short_code)
     assert.equal(data.recipient, args.short_code ? undefined : exampleRecipient)
-    assert.equal(data.confirmation_name, args.contact)
+    assert.equal(data.confirmation_name, args.contact ? 'Zoë Kim' : undefined)
     assert.ok(data.draft_id && data.expires_at > time)
   }
   console.log('PASS authenticated Swift SMS drafts by name, phone number and short code')

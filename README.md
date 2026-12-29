@@ -21,7 +21,9 @@ Sync iMessage and SMS/MMS conversations with ChatGPT on demand. Open attachments
 | “Prepare this PDF for Alex by iMessage.” | An unsent file draft with the recipient, file name and size |
 | “Watch for a reply to my last message to Alex for five minutes.” | A background watch you can check or cancel |
 
-The first three requests each have a one-call path through `recent_messages`. If more than one conversation matches a name, the plugin can ask which one you mean.
+The first three requests each have a one-call path through `recent_messages`. Use a first name or a partial name for both reading and drafting. When “Gar” matches one direct conversation with Gary Miller, ChatGPT can open that conversation or prepare a draft in one call. If several people match, the bridge asks you to choose before returning any messages or preparing a draft.
+
+Tool results are native JSON in `structuredContent.data`. See the [tool guide](docs/tools.md#names-and-results) for the result format and how to handle ambiguous matches.
 
 ## How syncing works
 
@@ -52,7 +54,7 @@ Follow the [installation guide](docs/setup.md) to publish your own private relay
 
 ## Sending is optional
 
-New installs start **read-only**. Enabling replies requires a separate opt-in on the Mac and in the relay. In chat or voice, ChatGPT should use the name you gave when it identifies one person. It should mention an address only when needed to distinguish recipients or when there is no name.
+New installs start **read-only**. Enabling replies requires a separate opt-in on the Mac and in the relay. In chat or voice, ChatGPT should confirm the resolved name from Contacts. It should mention an address only when needed to distinguish recipients or when there is no name.
 
 ChatGPT is instructed to confirm every recipient and read the entire message verbatim, then wait for a yes, unless you explicitly waive review for that specific message. **ChatGPT enforces the conversation rule.** The app cannot verify what was displayed or spoken. Leave sending disabled if you need independent approval.
 

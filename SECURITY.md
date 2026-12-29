@@ -29,7 +29,7 @@ Event delivery uses verified HTTPS callbacks on approved ChatGPT or OpenAI origi
 
 ## Optional sending
 
-Both the relay and Mac must opt in. Messages automation uses a fixed script with arguments and checks that the account, route, recipients and draft still match. This limits changes and repeat attempts. It cannot prove that ChatGPT showed the draft to a person. Leave the feature disabled if you require independent human authorization.
+Both the relay and Mac must opt in. For a partial name the Mac resolves the destination before preparing a draft. When a name matches several direct conversations, the bridge can return their names and masked hints without message bodies. The review label comes from the resolved contact. It is excluded from the send arguments. A change to that saved name invalidates the pending draft. Messages automation uses a fixed script with arguments and checks that the account, route, recipients and draft still match. This limits changes and repeat attempts. It cannot prove that ChatGPT showed the draft to a person. Leave the feature disabled if you require independent human authorization.
 
 Sending SMS requires a separate opt-in on both sides. General SMS allows a single recipient by saved name, full international phone number or four- to six-digit short code. A saved name must resolve to one phone number. Confirm the SMS label, the name or exact destination and the entire text before sending. A contact lookup exposes the resolved phone number to ChatGPT even when the review uses only the name.
 

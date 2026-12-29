@@ -339,6 +339,9 @@ import Foundation
         func call(_ op: String, _ data: Object) -> Object { book.execute(op, data, deadline: 9000) }
         func draft(_ data: Object) -> Object {
             var reply = call("sms_draft", data)
+            if data["contact"] != nil {
+                precondition(reply.removeValue(forKey: "confirmation_name") as? String == contact.name)
+            }
             let field = data["short_code"] == nil ? "recipient" : "short_code"
             precondition(Set(reply.keys) == [field, "text", "draft_id", "expires_at"])
             precondition(reply[field] as? String == (data["short_code"] as? String ?? phone))

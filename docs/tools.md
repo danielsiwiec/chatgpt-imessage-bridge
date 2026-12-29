@@ -2,6 +2,14 @@
 
 Ask for the information you want. The plugin defines the following tools for ChatGPT. The examples use fictional names and IDs.
 
+## Names and results
+
+Use `contact` directly with `recent_messages`, `prepare_imessage`, `prepare_sms` or `prepare_attachment`. A first name or prefix such as `Gar` can match `Gary Miller`. Matching ignores case and accents and looks at the start of each word. Use at least two letters in one word. A unique direct chat resolves automatically. An existing iMessage conversation can distinguish two addresses on the same card. For SMS drafts, a name must select a single verified contact and phone.
+
+If `resolution` is `ambiguous`, ask which person the user means. Show only enough of the returned names and masked hints to distinguish them. For a selected iMessage conversation, pass the candidate’s `id` as `chat_id` and omit `contact`. When there are no choices, request a more specific name or an exact destination. A `not_found` or `incomplete` result never authorizes a broader inbox search. An unresolved name returns no message content or usable draft.
+
+Read successful tool results from `result.structuredContent.data`. Most responses include `result.structuredContent.source` to identify the service. A tool error sets `isError` and returns the code in `structuredContent.error`. Files keep their image, text or resource blocks in `content` alongside structured metadata. There is no JSON string to parse from the first text block.
+
 ## Reading conversations
 
 | Tool | Example arguments | Result |
@@ -100,11 +108,11 @@ Confirm the service, recipient or group members, exact file name and byte size. 
 Both tools below are available only when the relay exposes sending. The Mac must also have sending enabled.
 
 1. `prepare_imessage` takes `text` and exactly one of `contact`, `recipient` or `chat_id`. A named recipient can use a unique existing direct conversation. An exact recipient is an international number with a leading plus or an email address. Choose an existing group by chat ID.
-2. In chat or voice, confirm each recipient, including every group member. For a unique contact match, use only the name the user gave. If several contacts match, ask the user to choose. Show or speak an address only to distinguish matches or when no name is available. Prefer the shortest suffix that makes the choice clear. Never guess a name from an address.
+2. In chat or voice, confirm each recipient, including every group member. For a unique contact match, use the returned `confirmation_name`. If several contacts match, ask the user to choose. Show or speak an address only to distinguish matches or when no name is available. Prefer the shortest suffix that makes the choice clear. Never guess a name from an address.
 3. Read back the complete text verbatim, including punctuation, emoji and line breaks, then wait for an explicit yes. Skip the review and the extra yes only when the user explicitly asks to send **that message** without review.
 4. `send_imessage` takes the exact `draft_id`, ordered `recipients` and unchanged `text` from preparation. Any change requires a new draft and review. A new preparation replaces the pending draft. Drafts are held in memory for up to three minutes and consumed on a send attempt.
 
-For a successful single-recipient lookup by `contact`, the relay returns the submitted name as `confirmation_name`. The field is for display and speech only. It is absent for drafts prepared by address or chat ID. The tool result still includes every full address in `recipients`. Keep those addresses unchanged for sending.
+For a successful single-recipient lookup by `contact`, the Mac supplies the verified saved name as `confirmation_name`. For example, a draft requested for “Gar” might display “Gary Miller”. The field is for display and speech only. It is absent for drafts prepared by address or chat ID. The tool result still includes every full address in `recipients`. Keep those addresses unchanged for sending.
 
 ## Reviewing an SMS
 
@@ -114,7 +122,7 @@ Call `prepare_sms` with the full `text` and **exactly one** of the following fie
 
 | Field | What to supply |
 | --- | --- |
-| `contact` | The user’s saved contact name. It must resolve to one phone number. Ask for the exact number if the match is ambiguous. |
+| `contact` | A saved name or prefix that resolves to one contact and one phone number. Ask for the exact number if the match is ambiguous. |
 | `recipient` | The full international phone number as a string, with a leading `+` and 7–15 digits. The first digit must be nonzero. Never guess a country code. |
 | `short_code` | The exact four to six ASCII digits as a string. Preserve leading zeros and never add a country code. |
 

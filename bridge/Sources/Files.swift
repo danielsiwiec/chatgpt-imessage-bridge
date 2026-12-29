@@ -226,8 +226,10 @@ extension DraftBook {
             pendingFile = PendingFile(id: id, metadata: meta, selector: selector,
                                       route: route, data: file.data, expires: expires)
             meta["expires_at"] = expires
+            if let name = route.confirmationName { meta["confirmation_name"] = name }
             return meta
-        } catch Failure.ambiguous { return ["error": "ambiguous_recipient"] }
+        } catch Failure.choices(let choices) { return choices }
+        catch Failure.ambiguous { return ["error": "ambiguous_recipient"] }
         catch Failure.missing { return ["error": "recipient_not_found"] }
         catch Failure.unavailable { return ["error": "messages_automation_unavailable"] }
         catch { return ["error": a["service"] as? String == "sms" ? "sms_route_unavailable" : "unverified_route"] }

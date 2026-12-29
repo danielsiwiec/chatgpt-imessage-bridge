@@ -204,7 +204,8 @@ console.log('PASS scoped reply events, signed challenge, rotation, encrypted sta
   async function tool(name, args) {
     const { result } = await mcp('tools/call', { name, arguments: args, _meta })
     assert.equal(result.isError, false)
-    const payload = JSON.parse(result.content[0].text)
+    const payload = result.structuredContent
+    assert.deepEqual(result.content, [])
     if (args.status_only) assert.deepEqual(Object.keys(payload), ['data'])
     else assert.equal(payload.source, 'SMS')
     return payload.data

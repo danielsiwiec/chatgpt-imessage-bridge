@@ -86,11 +86,15 @@ In ChatGPT, connect the private iMessage plugin created for the Site. Check **Pl
 - When ready to share a result with ChatGPT, ask “Check my last iMessage.” If ChatGPT does not select the plugin automatically, select it in the tools menu.
 - For a conversation, try “Show the last five texts with Alex, including my replies.”
 
+## Upgrading an existing installation
+
+Update the private relay first. Keep your project ID, secrets and D1 data. Clients should read tool output from `structuredContent.data`. Then stop the login job, preserve the previous signed app for rollback and install the updated app with your existing origin and sending options. The updated app supplies the saved name when you prepare a draft using a partial name. Keep the existing Keychain enrollment. macOS may request access again after the signature changes. Recheck the permissions, restart the job and check `connection_status`.
+
 ## Enable replies later
 
 Read [the review rules](tools.md#reviewing-a-reply) first. Open Messages and use one connected iMessage account. Stop the job, move the existing app to Trash, then repeat the install command with `--allow-send`. Keep the same origin and Keychain enrollment. Recheck Full Disk Access, run `./scripts/bridge permissions` and allow Automation for Messages. Recheck status and start the job. Set `BRIDGE_ALLOW_SEND` to the exact string `1` and republish the private Site. The plugin should now expose both reply tools.
 
-For a safe check, ask ChatGPT to prepare a draft for a known contact and **leave it unsent**. For a unique match, expect the name you gave and the complete message in the confirmation. The tool result still contains the exact address. The draft expires automatically after three minutes. To turn sending off, remove the relay setting, republish, and reinstall locally without `--allow-send`.
+For a safe check, ask ChatGPT to prepare a draft for a known contact and **leave it unsent**. Try a partial first name. For a unique match, expect the saved name from Contacts and the complete message in the confirmation. The tool result still contains the exact address. The draft expires automatically after three minutes. To turn sending off, remove the relay setting, republish, and reinstall locally without `--allow-send`.
 
 ## Optional SMS
 

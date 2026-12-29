@@ -49,7 +49,8 @@ class RouteTests(unittest.TestCase):
         self.names.assert_called_once_with("Alex", self.resources, thread_candidates=True)
         self.populate()
         self.names.return_value = {"+12025550123": "Alex Sample"}
-        self.assertEqual(self.resolve(contact="Alex"), {"participants": ["+12025550123"], "guid": ""})
+        self.assertEqual(self.resolve(contact="Alex"), {
+            "participants": ["+12025550123"], "guid": "", "confirmation_name": "Alex Sample"})
         self.names.assert_called_with("Alex", self.resources, sending=True)
         for name in ("Alex Sample", "Alex Second"):
             self.names.return_value["alex@example.invalid"] = name
@@ -99,13 +100,13 @@ class RouteTests(unittest.TestCase):
         # A group also matches both addresses. Only direct history is eligible.
         expected={"participants":["+12025550123"],"guid":"","thread_id":1,
                   "thread_guid":"iMessage;-;+12025550123"}
-        self.assertEqual(self.resolve(contact="Alex"),expected)
-        self.names.assert_called_once_with("Alex",self.resources,thread_candidates=True)
+        self.assertEqual(self.resolve(contact="Ale"), {**expected, "confirmation_name": "Alex Sample"})
+        self.names.assert_called_once_with("Ale",self.resources,thread_candidates=True)
         self.reverse.assert_called_once_with(["+12025550123"],self.resources,None)
         conn.execute("UPDATE chat SET guid='any;-;+12025550123',service_name='any' WHERE ROWID=1")
         conn.execute("UPDATE handle SET service='SMS' WHERE ROWID=1")
         expected["thread_guid"]="any;-;+12025550123"
-        self.assertEqual(self.resolve(contact="Alex"),expected)
+        self.assertEqual(self.resolve(contact="Alex"), {**expected, "confirmation_name": "Alex Sample"})
         self.assertEqual(self.resolve(chat_id=1),expected)
         conn.execute("UPDATE message SET service='SMS' WHERE ROWID=1")
         self.assertEqual(self.resolve(chat_id=1),{"error":"unverified_route"})
@@ -141,7 +142,13 @@ class RouteTests(unittest.TestCase):
             INSERT INTO message(ROWID,date,handle_id) VALUES(3,9999999,2);
             INSERT INTO chat_message_join VALUES(3,3);
         """)
-        self.assertEqual(self.resolve(contact="Alex"),{"error":"ambiguous_recipient"})
+        self.assertEqual(self.resolve(contact="Ale"), {
+            "resolution": "ambiguous", "messages": [], "truncated": False,
+            "candidates": [
+                {"id": 1, "name": "Alex Sample", "peer": "…0123"},
+                {"id": 3, "name": "Alex Sample", "peer": "[email]"},
+            ],
+        })
         self.reverse.assert_not_called()
         self.names.assert_called_once()
 

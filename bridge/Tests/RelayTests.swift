@@ -18,14 +18,14 @@ import Foundation
             lookup: { target in
                 precondition(target["contact"] as? String == "Zoë")
                 count += 1
-                return DraftBook.Route(participants: ["+12025550123"], guid: "", account: "fixture")
+                return DraftBook.Route(participants: ["+12025550123"], guid: "", account: "fixture", savedName: "Zoë Kim")
             }, lookupSMS: { target in
                 count += 1
                 let name = target["contact"] as? String
                 let address = (target["short_code"] ?? target["recipient"]) as? String ?? "+12025550123"
                 precondition(name == nil || name == "Zoë")
                 let sms = DraftBook.Route.SMS(
-                    address: address, contact: name.map { .init(identifier: "fixture", name: $0) })
+                    address: address, contact: name.map { _ in .init(identifier: "fixture", name: "Zoë Kim") })
                 return DraftBook.Route(participants: [address], guid: "", account: "SMS:fixture", sms: sms)
             }, attempt: { _, _, _ in fatalError("Never run a real adapter") })
         func run(_ packet: String, _ c: String, _ t: Int64) throws -> Data {

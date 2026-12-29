@@ -15,8 +15,9 @@ import Foundation
         var expected = Data("File message".utf8)
         var verified = true
         var ready = true
-        let book = DraftBook(clock: { now }, lookup: { _ in
-            DraftBook.Route(participants: [peer], guid: "", account: account)
+        let book = DraftBook(clock: { now }, lookup: { target in
+            DraftBook.Route(participants: [peer], guid: "", account: account,
+                            savedName: target["contact"] == nil ? nil : "Gary Miller")
         }, lookupSMS: { _ in
             DraftBook.Route(participants: [peer], guid: "", account: account, sms: .init(address: peer))
         }, fileHome: home, fileRead: { args in
@@ -48,6 +49,12 @@ import Foundation
             return result
         }
         let draft = file("note.txt")
+        var named = draft
+        named.removeValue(forKey: "recipient")
+        named["contact"] = "Gar"
+        var prepared = review(named)
+        precondition(prepared.removeValue(forKey: "confirmation_name") as? String == "Gary Miller")
+        precondition(Enrollment.validInbox("submit_file", prepared))
         for name in [".hidden.txt", "../x.txt", "a/b.txt", "x\\y.txt", "a:b.txt",
                      "note\u{202e}.txt", "x.exe", "x.txt\n"] {
             precondition(!FileContract.valid("file_draft", file(name)))

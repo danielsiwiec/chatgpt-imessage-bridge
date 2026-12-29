@@ -7,8 +7,8 @@
   <key>CFBundleExecutable</key><string>MessageBridge</string>
   <key>CFBundleName</key><string>ChatGPT iMessage Bridge</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>1.1</string>
+  <key>CFBundleVersion</key><string>2</string>
   <key>LSUIElement</key><true/>
   <key>NSContactsUsageDescription</key>
   <string>Match senders and conversation names for ChatGPT. If sending is enabled, use contact addresses to route drafts.</string>

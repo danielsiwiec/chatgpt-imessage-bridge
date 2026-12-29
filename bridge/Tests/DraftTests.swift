@@ -39,7 +39,11 @@ private final class Fixture {
     func prepare(_ book: DraftBook, _ selector: Object = ["recipient": phone]) -> Object {
         var args = selector
         args["text"] = body
-        let reply = book.execute("draft", args, deadline: time + 10_000)
+        var reply = book.execute("draft", args, deadline: time + 10_000)
+        if selector["contact"] != nil {
+            precondition(reply.removeValue(forKey: "confirmation_name") as? String == current.savedName)
+            precondition(current.savedName != nil)
+        }
         precondition(Set(reply.keys) == ["draft_id", "recipients", "text", "expires_at"])
         guard let id = reply["draft_id"] as? String,
             UUID(uuidString: id)?.uuidString.lowercased() == id,
@@ -155,6 +159,7 @@ private func rejected(_ reply: Object) -> Bool {
         }
         let f = Fixture()
         let book = f.start()
+        f.current.savedName = "Alex Taylor"
         let args = f.prepare(book, ["contact": "Alex"])
         f.lookupFailure = .ambiguous
         precondition(rejected(f.submit(book, args)))
@@ -165,7 +170,9 @@ private func rejected(_ reply: Object) -> Bool {
     static func boundConversations() throws {
         let named: Object = ["contact": "Alex"]
         let selected: Object = ["chat_id": 7]
-        let base: Object = ["participants": [phone], "guid": "", "thread_id": 7, "thread_guid": "any;-;" + phone]
+        let anonymous: Object = ["participants": [phone], "guid": "", "thread_id": 7, "thread_guid": "any;-;" + phone]
+        var base = anonymous
+        base["confirmation_name"] = "Alex Taylor"
         var accountChecks = 0
         func resolve(_ value: Object, _ target: Object) throws -> Route {
             let snapshot = try object(JSONSerialization.data(withJSONObject: value))
@@ -176,8 +183,11 @@ private func rejected(_ reply: Object) -> Bool {
             }
         }
         let unified = try resolve(base, named)
-        let byID = try resolve(base, selected)
-        precondition(unified == byID && unified.source?.id == 7 && unified.source?.guid == "any;-;" + phone)
+        let byID = try resolve(anonymous, selected)
+        precondition((try? resolve(base, selected)) == nil)
+        precondition((try? resolve(anonymous, named)) == nil)
+        precondition(unified.savedName == "Alex Taylor" && byID.savedName == nil)
+        precondition(unified.source == byID.source && unified.source?.id == 7 && unified.source?.guid == "any;-;" + phone)
         var imessage = base
         imessage["thread_guid"] = "iMessage;-;" + phone
         let original = try resolve(imessage, named)
@@ -191,7 +201,13 @@ private func rejected(_ reply: Object) -> Bool {
             let args = f.prepare(book, target)
             precondition(f.submit(book, args)["status"] as? String == "submitted" && f.attempts == 1)
         }
-        for (initial, next) in [(unified, direct), (direct, unified), (unified, replaced), (unified, original)] {
+        var renamed = unified
+        var noThread = direct
+        renamed.savedName = "Alex Smith"
+        noThread.savedName = unified.savedName
+        for (initial, next) in [
+            (unified, noThread), (noThread, unified), (unified, replaced), (unified, original), (unified, renamed),
+        ] {
             let f = Fixture()
             let book = f.start()
             f.current = initial
@@ -201,7 +217,32 @@ private func rejected(_ reply: Object) -> Bool {
             f.current = initial
             precondition(rejected(f.submit(book, args)) && f.attempts == 0)
         }
+        let choices: [Object] = [
+            ["id": 7, "name": "Alex Taylor", "peer": "…0123"],
+            ["id": 8, "name": "Alex Smith", "peer": "[email]"],
+        ]
+        let ambiguous: Object = [
+            "resolution": "ambiguous", "messages": [], "candidates": choices, "truncated": false,
+        ]
         let checked = accountChecks
+        do {
+            _ = try resolve(ambiguous, named)
+            preconditionFailure("Multiple matches must not create a route")
+        } catch DraftBook.Failure.choices(let result) {
+            let f = Fixture()
+            let book = f.start()
+            f.lookupFailure = .choices(result)
+            let reply = book.execute("draft", ["contact": "Alex", "text": body], deadline: f.time + 10_000)
+            precondition(Set(reply.keys) == ["resolution", "candidates", "truncated"])
+            precondition((reply["candidates"] as? [Object])?.count == 2 && f.attempts == 0)
+        }
+        var invalid = ambiguous
+        invalid["messages"] = [["text": "private"]]
+        do {
+            _ = try resolve(invalid, named)
+            preconditionFailure("Expected invalid resolution")
+        } catch BridgeError.invalid {}
+
         for selector: Object in [["chat_id": 8], ["recipient": phone], ["contact": "Alex", "chat_id": 7]] {
             precondition((try? resolve(base, selector)) == nil)
         }
@@ -211,7 +252,7 @@ private func rejected(_ reply: Object) -> Bool {
             ["thread_guid": NSNull()], ["thread_guid": "any;-;" + peer],
             ["thread_guid": "SMS;-;" + phone], ["thread_guid": "any;+;chat123"],
             ["thread_guid": "imessage;-;" + phone], ["guid": "iMessage;-;" + phone],
-            ["participants": [phone, peer]], ["extra": 1],
+            ["participants": [phone, peer]], ["extra": 1], ["confirmation_name": phone], ["confirmation_name": peer],
         ] {
             let bad = base.merging(patch) { _, new in new }
             precondition((try? resolve(bad, named)) == nil)

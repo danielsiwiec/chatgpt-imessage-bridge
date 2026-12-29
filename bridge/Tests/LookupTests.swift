@@ -177,7 +177,9 @@ private func search(_ text: String, limit: Int = 10) throws -> Results {
         }
         let single = try resolve([card], [card])
         precondition(single == phone)
-        precondition((try? resolve([card], [card], query: "Zo")) == nil)
+        precondition((try? resolve([card], [card], query: "Zo")) == phone)
+        precondition((try? resolve([card], [card], query: "oë")) == nil)
+        precondition((try? resolve([card, other], [card], query: "Zo")) == nil)
         precondition((try? resolve([], [card])) == nil)
         precondition((try? resolve([card, other], [card])) == nil)
         precondition((try? resolve([card], [card, other])) == nil)

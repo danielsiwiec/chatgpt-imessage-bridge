@@ -231,12 +231,11 @@ struct SMSContact {
     {
         let cards = try lookup(.name(input))
         guard let card = cards.first else { throw Failure.missing }
-        // A prefix search may suggest a card, but only complete name
-        // components can select one for sending. A first name is sufficient.
-        let tokens = words(input)
-        let full = words(card.name)
-        guard cards.count == 1, !card.identifier.isEmpty,
-            safe(card.name), !tokens.isEmpty, tokens.allSatisfy(full.contains)
+        // Use the same word prefixes as the direct chat lookup. Still require
+        // one card, one phone and an exact reverse lookup of the same card.
+        let query = try Query(input, limit: 2)
+        guard cards.count == 1, !card.identifier.isEmpty, query.kind == .name,
+            safe(card.name), query.matchesName(card.name)
         else { throw Failure.ambiguous }
         let number = try card.uniqueNumber()
         let reverse = try lookup(.number(number))

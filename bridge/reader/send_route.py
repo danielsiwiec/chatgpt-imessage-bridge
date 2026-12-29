@@ -55,7 +55,7 @@ def _snapshot(conn, chat_id, *, names=None):
             if selection.get("resolution") == "not_found":
                 return {"no_thread": True}
             if selection.get("resolution") == "ambiguous":
-                return {"error": "ambiguous_recipient"}
+                return selection
             raise ValueError
         chat_id = selection
     chat = _columns(conn, "chat")
@@ -133,16 +133,17 @@ def _named_route(db, query, resources):
     if not candidates:
         return {"error": "recipient_not_found"}
     result = _read_only(db, lambda conn: _snapshot(conn, None, names=candidates))
-    if result.get("error") == "ambiguous_recipient":
+    if result.get("resolution") == "ambiguous":
         return result
     if "thread_id" in result:
         # Only the selected address has to reverse-resolve. An unrelated
         # secondary email cannot invalidate an established phone conversation.
         peer, = result["participants"]
         exact = inbox_names._batch([peer], resources, None)
-        if exact != ({peer: candidates[peer.lower()]}, set()):
+        name = candidates[peer.lower()]
+        if exact != ({peer: name}, set()):
             raise ValueError
-        return result
+        return {**result, "confirmation_name": name}
     if result != {"no_thread": True}:
         raise ValueError
     # Only a complete negative lookup permits the stricter new-recipient path.
@@ -154,7 +155,7 @@ def _named_route(db, query, resources):
     address, = names
     if not _handle(address) or candidates != {address.lower(): names[address]}:
         raise ValueError
-    return {"participants": [address], "guid": ""}
+    return {"participants": [address], "guid": "", "confirmation_name": names[address]}
 
 
 def route(db: Path, args: dict, resources: Path) -> dict:

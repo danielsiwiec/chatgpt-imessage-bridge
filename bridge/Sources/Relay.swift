@@ -49,7 +49,7 @@ struct Enrollment {
         return formatter.string(from: date) == fields
     }
 
-    private static func validateDisplayName(_ value: Any) throws {
+    static func validateDisplayName(_ value: Any) throws {
         guard let name = value as? String,
             (1...128).contains(name.unicodeScalars.count),
             !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -246,7 +246,7 @@ struct Enrollment {
                 && scalars.dropFirst().allSatisfy { (48...57).contains($0.value) })
     }
 
-    private static func validateResolution(_ reply: Object) throws {
+    static func validateResolution(_ reply: Object) throws {
         guard Set(reply.keys) == ["messages", "resolution", "truncated", "candidates"],
             let messages = reply["messages"] as? [Object], messages.isEmpty,
             let resolution = reply["resolution"] as? String,
