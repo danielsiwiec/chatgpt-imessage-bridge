@@ -1376,6 +1376,25 @@ async function device(req, env, kind, now, sleep, ctx) {
 }
 
 // The mailbox has one slot. Never replace in-flight work or retry a send.
+// Only single-job reads may wait for a free slot. An empty conditional
+// insert proves the device never received this ticket. A database error,
+// a device response (even busy) or a timeout must never requeue a job.
+const waitableReads = new Set(['status', 'recent', 'conversations', 'list', 'unread', 'history', 'search'])
+async function admitJob(insert, op, ticket, deadline, packet, now, sleep, signal) {
+  const until = Math.min(now() + 4000, deadline - 500)
+  let result = await insert.bind(ticket, deadline, packet, now()).run()
+  if (!waitableReads.has(op)) return result
+  for (let i = 0; result.meta.changes === 0 && i < 12; i++) {
+    const delay = Math.min(125 * (i + 1), 350)
+    if (signal?.aborted || now() + delay > until) break
+    await sleep(delay)
+    const t = now()
+    if (signal?.aborted || t > until) break
+    result = await insert.bind(ticket, deadline, packet, t).run()
+  }
+  return result
+}
+
 async function exchange(env, op, args, now, sleep, signal, requested = args) {
   const c = await config(env),
     db = env.DB,
@@ -1388,14 +1407,12 @@ async function exchange(env, op, args, now, sleep, signal, requested = args) {
     const receipt = await readSMS(env, requested.draft_id, now)
     return receipt ? {data:receipt} : {error:'receipt_unavailable_do_not_resend'}
   }
-  const queued = await db
-    .prepare(
-      `INSERT INTO bridge_mailbox(slot,ticket,deadline,state,packet) VALUES(1,?,?,'queued',?)
+  const insert = db.prepare(
+    `INSERT INTO bridge_mailbox(slot,ticket,deadline,state,packet) VALUES(1,?,?,'queued',?)
     ON CONFLICT(slot) DO UPDATE SET ticket=excluded.ticket, deadline=excluded.deadline, state='queued',
     packet=excluded.packet WHERE bridge_mailbox.deadline<=?`,
-    )
-    .bind(ticket, deadline, packet, now())
-    .run()
+  )
+  const queued = await admitJob(insert, op, ticket, deadline, packet, now, sleep, signal)
   if (!changed(queued)) {
     if (tracked) await abandonSMS(env,ticket)
     return { error:'messages_busy' }
@@ -2609,7 +2626,7 @@ const apiMonitorTools=[
   apiTool('unsubscribe','Stop the requested subscription and clear pending copies. Provide subscription_id or chat_id and transport. Leave device messages unchanged. Remove its notification task as well.',
     apiLookup,[],'monitor'),
   apiTool('get_pending',
-    'First action on reply.received. Use data.subscription_id from the event, or chat_id and transport. Pass its cursor as event_cursor only on wake. Deduplicate replayed messages by message_id. Handle the oldest batch before housekeeping. Acknowledge the returned data.cursor after processing. If more_pending, fetch again without event_cursor. During live support use wait_seconds 15–30 for a bounded fallback. Pass task_started_at in Unix ms only if known. status_only includes latency percentiles without marking messages read.',
+    'First action on reply.received. Use data.subscription_id from the event, or chat_id and transport. Pass its cursor as event_cursor only on wake. Deduplicate replayed messages by message_id. Handle the oldest batch before housekeeping. Acknowledge the returned data.cursor after processing. If more_pending, fetch again without event_cursor. In live support, wait_seconds 15–30 waits on the relay without occupying the device slot for sends. Pass task_started_at in Unix ms only if known. status_only includes latency percentiles without marking messages read.',
     {...apiLookup,status_only:{type:'boolean'},task_started_at:apiClock,
       event_cursor:{...cursorSchema,description:'Optional notification cursor to suppress duplicate wakes. Omit on recovery and for later pages.'},
       wait_seconds:{type:'integer',minimum:15,maximum:30}}),
@@ -2620,7 +2637,7 @@ function apiCatalog(env) {
   const reads=apiReadTools()
   return [...reads.filter(x=>x.name!=='read_attachment'),...(sendingEnabled(env)?apiSendTools(env):[]),
     ...apiMonitorTools,...reads.filter(x=>x.name==='read_attachment'),
-    apiTool('connection_status','Check the linked device and permissions without reading messages or contacts.')]
+    apiTool('connection_status','Check the linked device and permissions without reading messages or contacts. Each bridge handles one foreground device job at a time. This check, get_messages and list_conversations wait up to four seconds for a free slot. Run device requests sequentially if busy.')]
 }
 const apiErrorMap={
   invalid_or_disabled_operation:'invalid_arguments',invalid_identifier:'invalid_arguments',
@@ -2637,7 +2654,7 @@ const apiErrorMap={
 }
 function apiAdvice(code) {
   const messages={
-    busy:'Let the active operation finish. For a send, check its draft ID with get_send_status first.',
+    busy:'One device job can run at a time. Let it finish before retrying a read. For a send, check get_send_status with the original draft ID. Never resend automatically.',
     device_timeout:'Check connection_status. For a send, check get_send_status using the draft ID. Never resend automatically.',
     device_unavailable:'Check connection_status and the linked device. Check any pending send by its draft ID.',
     invalid_arguments:'Check the operation fields, transport and identifiers. Supply exactly one selector where required.',
@@ -3429,7 +3446,7 @@ function metadata(m, available) {
       return ok({
         protocolVersion: '2025-06-18',
         capabilities: { tools: {}, events: {} },
-        serverInfo: { name: 'imessage', version: '4.0.1' },
+        serverInfo: { name: 'imessage', version: '4.0.2' },
       })
     case 'notifications/initialized':
       return empty(202)
