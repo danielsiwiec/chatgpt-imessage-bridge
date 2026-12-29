@@ -7,6 +7,9 @@ python3 -B -m unittest discover -s bridge/reader/tests
 node relay/scripts/build.mjs --check
 node relay/events-test.mjs
 node relay/stream-test.mjs
+node relay/v2-reads-test.mjs
+node relay/v2-sends-test.mjs
+node relay/v2-test.mjs
 node relay/sms-test.mjs
 if [[ "$(uname -s)" != Darwin ]]; then
     node relay/test.mjs

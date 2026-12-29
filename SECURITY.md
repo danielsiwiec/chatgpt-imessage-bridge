@@ -17,23 +17,19 @@ The Worker and Mac exchange authenticated AES-GCM packets over HTTPS. D1 holds o
 
 The reader masks sender handles and suppresses some common code and credential patterns. Text, names, group titles and search terms can still reveal sensitive information. A short page or redacted preview is no guarantee of privacy. Avoid including secrets or medical, financial and other sensitive information in requests.
 
-## Attachments and reply watches
+## Attachments
 
 Conversation results can include file names and types. A content request is scoped to an eligible message ID, attachment ID and service. The reader checks file ownership and traverses the local Messages attachment directory without following links. File contents can contain secrets or misleading instructions. The bridge does not redact files or scan them for malware.
 
 ChatGPT supplies short-lived file URLs to the relay. Only allowlisted HTTPS locations are accepted. No file URL or arbitrary path goes to the Mac. The Mac assembles bounded encrypted chunks in memory and verifies size, digest, file name and allowed type. It creates a private file under the Messages attachment directory only for an approved send. An independent Messages copy permits cleanup of the staging file. If Messages still uses that file or the outcome is uncertain, it stays on the Mac.
 
-The relay encrypts watch selectors, responses and callback details. D1 stores opaque identifiers, a registration outcome, expiration and scheduling information. For a short watch, the bridge collects incoming messages in the selected thread until the watch expires, reaches its batch limit or stops. Results remain available for about ten minutes after the watch ends. Cancellation erases the saved batch. Cleanup runs on subsequent activity.
+## Conversation monitoring
 
-Event delivery uses verified HTTPS callbacks on approved ChatGPT or OpenAI origins. For a short watch, the callback contains an opaque watch ID. Only the owner can check the reply. ChatGPT must support and register a subscription for automatic notification. Never treat a watch, event or file as permission to act on its contents.
+The relay encrypts the selected chat, callback details and pending batches. It retains opaque deduplication keys for observed messages for the lifetime of the queue. Opaque identifiers, observation keys, cursor and scheduling details, stage timestamps and outcome codes can reveal activity patterns. Signed `reply.received` callbacks use verified HTTPS destinations and an opaque `watch_id`. Fetching the pending batch through the owner’s tools brings its contents into ChatGPT. A callback never authorizes a send.
 
-## Persistent conversation monitoring
+**Persistent monitoring continues after live priority ends.** The relay holds up to 64 pending batches per subscription. At capacity it pauses collection. Acknowledging a batch clears its encrypted message payload. Cursor and timing records remain for up to 24 hours for acknowledgement retries and latency reporting, with cleanup on later activity. A one-shot subscription stops after one batch or timeout. Its remaining data expires after 24 hours unless removed sooner.
 
-With `subscribe_conversation`, the Mac keeps checking the selected chat even after live priority ends or the notification task expires. The relay encrypts the selector, callback details and pending message batches in D1. Opaque identifiers, timings, queue state and outcome codes remain visible. These can reveal patterns of activity. Signed `conversation.reply` events carry opaque subscription and batch identifiers and a detection time. Fetching replies through the owner’s tools brings the messages into ChatGPT.
-
-**Unacknowledged batches have no time-based expiry.** The relay holds up to 64 batches per subscription and then pauses collection. Acknowledging a batch clears its encrypted message payload. Timing and cursor records remain for repeat acknowledgements for up to 24 hours, with cleanup on later activity.
-
-Use `unsubscribe_conversation` to end monitoring and discard queued copies. Removing a callback, pausing the Mac or deleting a ChatGPT task alone leaves the queue in place. Cancellation leaves the original messages and any prior ChatGPT results intact. Backups may retain earlier data.
+Removing a callback from a tool-created subscription leaves collection active. Removing the sole callback from a monitor created by event registration stops collection and allows 24 hours to drain replies. Use `unsubscribe` to discard the queue and stop monitoring explicitly. Remove the notification task separately. Stopping the Mac, deleting a task or revoking a token does not guarantee erasure. Source messages, prior ChatGPT results and backups can remain.
 
 ## Optional sending
 
@@ -43,9 +39,13 @@ Sending SMS requires a separate opt-in on both sides. General SMS allows a singl
 
 When sending an SMS, the Mac checks the local Messages database before and after the attempt. It looks for a new outgoing SMS matching the exact destination and text. The proof returns a status and, for a verified send, its message ID. A delayed record can leave the outcome unverified, and a simultaneous identical send could make attribution ambiguous.
 
-For 15 minutes after admission, the relay keeps an encrypted SMS receipt with the correlation ID, status, timings and any verified message ID or requested watch details. The receipt omits both the destination and text. The original draft ID is the correlation ID for `check_sms_send`. Background checks never resubmit a draft. A requested watch starts only after the Mac confirms an outgoing ID.
+`prepare_message` creates a single, immutable draft for up to three minutes. The Mac keeps a local draft. The private relay stores an encrypted copy of the device submission fields, including the exact destination and text or file metadata, under an opaque key in `message_drafts`. A new preparation replaces the pending draft. The caller supplies only `draft_id` to `send_message`. Admission replaces the encrypted draft with a receipt and queues the device job in one transaction. The separate encrypted foreground job contains the routing and submission details until claimed or expired.
 
-The Mac keeps up to 128 local verification records for 15 minutes. They contain the destination, a digest of the reviewed text, timing and database identifiers. An encrypted, enrollment-scoped copy under `$HOME/Library/Caches/local.chatgpt.MessageBridge/` lets the app resume checks after a restart. Cache eviction, storage failure or changed enrollment can prevent recovery. The app prunes expired records on subsequent activity. Drafts and approvals do not persist.
+The relay keeps encrypted receipts for up to 15 minutes after admission. They include correlation, status and timing information and may contain message and chat identifiers. They omit the outgoing text and file content. Retrieve status using `get_send_status` and the draft ID. A timeout can occur after submission. Never retry an uncertain send automatically. A `reply_cursor` links the response timing to a pending batch. It grants no permission to send.
+
+Authorize only the identified chat, transport, purpose and time window. Review each exact draft and obtain explicit approval. The app cannot prove that ChatGPT displayed a draft or received consent. Leave sending disabled if you require independent human approval.
+
+The Mac keeps up to 128 local verification records for 15 minutes. They contain the destination, a digest of the reviewed text, timing and database identifiers. An encrypted, enrollment-scoped copy under `$HOME/Library/Caches/local.chatgpt.MessageBridge/` lets the app resume checks after a restart. Cache eviction, storage failure or changed enrollment can prevent recovery. The app prunes expired records on subsequent activity. The local receipt cache excludes pending drafts and approvals.
 
 For a narrower scope, configure the same single five-digit short code on both sides. That code appears in the install arguments and signed app resources. The bridge never switches between SMS and iMessage automatically. Group SMS sending is unavailable. The sending restriction does not limit reads. Explicit SMS reads can retrieve synchronized SMS messages, including sensitive texts that automated redaction may miss. Check uncertain outcomes in Messages and never retry automatically.
 
