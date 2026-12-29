@@ -316,8 +316,28 @@ console.log('PASS scoped reply events, signed challenge, rotation, encrypted sta
   const { result } = await register()
   await diagnostic('verified', 'received')
   const registered = sent.length
-  assert.equal((await poll()).status, 204)
-  assert.equal((await poll()).status, 204)
+  const next = async () => {
+    const response = await poll()
+    assert.equal(response.status, 200)
+    const assignment = await real.open(c.key, 'assignment', await response.text())
+    return real.open(c.key, 'job', assignment.packet)
+  }
+  const second = await next()
+  assert.equal(second.args.after_id, message.id)
+  assert.equal(sent.length, registered)
+  const question = { ...message, id: 43, text: 'What time?', sent_at: new Date(t).toISOString() }
+  assert.equal((await devicePost('result', { ticket: second.ticket, deadline: second.deadline,
+    data: { messages: [question], anchor_id: message.id, truncated: false },
+  })).status, 204)
+  const last = await next()
+  assert.equal(last.args.after_id, question.id)
+  const received = await tool('check_reply', args)
+  assert.deepEqual(received.messages, [message, question])
+  assert.equal(received.anchor_id, 41)
+  assert.equal((await devicePost('result', { ticket: last.ticket, deadline: last.deadline,
+    data: { messages: [], anchor_id: question.id, truncated: false },
+  })).status, 204)
+  await next()
   assert.equal(sent.length, registered + 1)
   const delivered = sent.at(-1)
   verify(delivered, result.id, delivery.secret)

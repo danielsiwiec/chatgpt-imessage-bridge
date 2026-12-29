@@ -7,6 +7,11 @@ import Foundation
         let body = "Café 🌲\nFixture"
         let args: Object = ["short_code": code, "text": body]
         let mode = CommandLine.arguments.dropFirst().first
+        let probe = ["correlation_id": UUID().uuidString.lowercased()]
+        precondition(Enrollment.validInbox("check_sms_send", probe) == (mode != "disabled"))
+        precondition(!Enrollment.validInbox("check_sms_send", ["correlation_id": "invalid"]))
+        precondition(!Enrollment.validInbox("check_sms_send", probe.merging(["text": body]) { a, _ in a }))
+        precondition(!Enrollment.validInbox("check_sms_send", ["draft_id": probe["correlation_id"]!]))
         if mode == "general" {
             general()
             return
@@ -66,6 +71,7 @@ import Foundation
                     "4e002845e7b5dcde3c3f1ad28930f4ba1b6db8b85f8fd3f3e2d9308a788af098")
                 precondition(args["wait_ms"] as? Int64 == 3500)
                 if outcome == "unavailable" { throw DraftBook.Failure.unavailable }
+                if outcome == "sent" { return ["status": outcome, "message_id": 9] }
                 return ["status": outcome]
             },
             attempt: { target, payload, _ in
@@ -115,7 +121,8 @@ import Foundation
         precondition(call("submit_sms", expired)["error"] as? String == "draft_unavailable")
         precondition(attempts == 0)
         let approved = prepare()
-        precondition(call("submit_sms", approved)["status"] as? String == "sent")
+        let confirmed = call("submit_sms", approved)
+        precondition(confirmed["status"] as? String == "sent" && confirmed["message_id"] as? Int == 9)
         precondition(call("submit_sms", approved)["error"] as? String == "draft_unavailable")
         fail = true
         outcome = "unverified"
@@ -150,6 +157,12 @@ import Foundation
         wire["draft_id"] = prepared["draft_id"]
         let sent = try roundTrip("submit_sms", wire)
         precondition((sent["data"] as? Object)?["status"] as? String == "sent")
+        precondition((sent["data"] as? Object)?["message_id"] as? Int == 9)
+        let checked = try roundTrip("check_sms_send", ["correlation_id": wire["draft_id"]!])
+        let proof = checked["data"] as! Object
+        precondition(proof.count == 2 && proof["status"] as? String == "sent" && proof["message_id"] as? Int == 9)
+        let missing = try roundTrip("check_sms_send", probe)
+        precondition((missing["data"] as? Object)?["status"] as? String == "unknown")
         let repeated = try roundTrip("submit_sms", wire)
         precondition(repeated["error"] as? String == "draft_unavailable" && attempts == 3)
         precondition(preflights == 3 && checks == 3)
@@ -167,8 +180,97 @@ import Foundation
             precondition(call("submit_sms", draft)["error"] as? String == "draft_unavailable")
             precondition(attempts == before + 1 && checks == attempts)
         }
+        delayedReceipt(sms, args)
         print(
             "PASS exact SMS route, one-use drafts, transport separation, account changes and no retry")
+    }
+
+    private static func delayedReceipt(_ route: DraftBook.Route, _ args: Object) {
+        var now: Int64 = 1_800_000_000_000
+        var baseline = 8
+        var evidence: Object = ["status": "unverified"]
+        var pendingQuery: Object = [:]
+        var attempts = 0
+        var timeout = false
+        var blocked = false
+        let book = DraftBook(
+            clock: { now }, lookup: { _ in fatalError() }, lookupSMS: { _ in route },
+            smsReceipt: { query in
+                if query.count == 1 {
+                    return ["since_ms": now, "watermark": baseline, "store": String(repeating: "a", count: 64)]
+                }
+                pendingQuery = query
+                return evidence
+            },
+            attempt: { _, _, deadline in
+                attempts += 1
+                if timeout {
+                    now = deadline + 1
+                    throw DraftBook.Failure.unavailable
+                }
+                return !blocked
+            })
+        func call(_ op: String, _ fields: Object) -> Object {
+            book.execute(op, fields, deadline: now + 9000)
+        }
+        func prepare() -> Object {
+            var draft = call("sms_draft", args)
+            draft.removeValue(forKey: "expires_at")
+            return draft
+        }
+        func check(_ draft: Object) -> Object {
+            call("check_sms_send", ["correlation_id": draft["draft_id"]!])
+        }
+        let first = prepare()
+        precondition(check(first)["status"] as? String == "unknown")
+        precondition(call("submit_sms", first)["status"] as? String == "unverified")
+        let firstQuery = pendingQuery
+        precondition(check(first)["status"] as? String == "unverified")
+        precondition(pendingQuery["wait_ms"] as? Int64 == 750)
+        now += 10000
+        baseline = 12
+        let second = prepare()
+        evidence = ["status": "sent", "message_id": 13]
+        precondition(call("submit_sms", second)["message_id"] as? Int == 13)
+        // The newer send's row must never satisfy the earlier correlation.
+        precondition(check(first)["status"] as? String == "unverified")
+        precondition(pendingQuery["through_id"] as? Int == 12)
+        precondition(pendingQuery["since_ms"] as? Int64 == firstQuery["since_ms"] as? Int64)
+        precondition(pendingQuery["watermark"] as? Int == 8)
+        precondition(pendingQuery["sha256"] as? String == firstQuery["sha256"] as? String)
+        for malformed: Object in [
+            ["status": "sent"], ["status": "sent", "message_id": true],
+            ["status": "sent", "message_id": 8], ["status": "sent", "message_id": 11.0],
+            ["status": "sent", "message_id": 11, "text": "unexpected"],
+            ["status": "failed", "message_id": 11],
+        ] {
+            evidence = malformed
+            let result = check(first)
+            precondition(result.count == 1 && result["status"] as? String == "unverified")
+        }
+        evidence = ["status": "sent", "message_id": 11]
+        precondition(check(first)["message_id"] as? Int == 11)
+        precondition(check(second)["message_id"] as? Int == 13)
+        precondition(attempts == 2)
+        precondition(call("submit_sms", first)["error"] as? String == "draft_unavailable")
+        baseline = 14
+        timeout = true
+        let uncertain = prepare()
+        precondition(call("submit_sms", uncertain)["status"] as? String == "unverified")
+        timeout = false
+        evidence = ["status": "sent", "message_id": 15]
+        precondition(check(uncertain)["message_id"] as? Int == 15)
+        precondition(attempts == 3)
+        blocked = true
+        let refused = prepare()
+        precondition(call("submit_sms", refused)["status"] as? String == "blocked")
+        precondition(check(refused)["status"] as? String == "unknown")
+        now += 900_000
+        for draft in [first, second, uncertain] {
+            precondition(check(draft)["status"] as? String == "unknown")
+        }
+        precondition(attempts == 4)
+        print("PASS correlated SMS verification, bounded row ranges, timeout recovery and expiry")
     }
 
     private static func general() {
@@ -227,7 +329,7 @@ import Foundation
                 if args.count == 1 {
                     return ["since_ms": 100, "watermark": 0, "store": String(repeating: "0", count: 64)]
                 }
-                return ["status": "sent"]
+                return ["status": "sent", "message_id": 1]
             },
             attempt: { target, text, _ in
                 precondition(target.sms != nil && text == body)

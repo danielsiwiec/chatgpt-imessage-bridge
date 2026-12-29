@@ -24,10 +24,15 @@ def stamp(raw):
 
 
 def clean_text(value):
+    return display_text(value)[0]
+
+
+def display_text(value):
+    """Return a display string and the reason it was withheld, if any."""
     value = value.replace("\ufffc", "").replace("\r\n", "\n").replace("\r", "\n")
     value = "".join(c for c in value if c in "\n\t\u200d" or unicodedata.category(c) not in ("Cc", "Cf", "Cs")).strip()
     if _SECRET.search(value) or (_SENSITIVE.search(value) and re.search(r"\d(?:[\s-]?\d){2}", value)):
-        return "[sensitive message hidden]"
+        return "[sensitive message hidden]", "sensitive_redaction"
     if not value:
-        return "[no displayable text]"
-    return value if len(value) <= 1500 else value[:1500] + "…"
+        return "[no displayable text]", "unsupported_content"
+    return (value if len(value) <= 1500 else value[:1500] + "…"), None

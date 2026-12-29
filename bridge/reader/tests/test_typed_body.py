@@ -2,7 +2,7 @@
 
 import unittest
 
-from bridge.reader.typed_body import decode_body
+from bridge.reader.typed_body import decode_body, decode_display_body
 
 
 # Wire layouts checked against synthetic NSAttributedString and
@@ -40,6 +40,20 @@ def _archive(text, mutable=False):
     return prefix + _integer(len(payload)) + payload + suffix
 
 
+def _styled_archive(text, mutable=False):
+    # NSArchiver fixtures produced with a single tag on UTF-16 range (3, 3).
+    # The remaining text returns to the initial style by reference.
+    suffix = (b"\x99\x02\x03\x92\x84\x9a\x9b\x01\x92\x84\x98\x98\x06custom\x86"
+              b"\x92\x84\x98\x98\x03tag\x86\x86\x99\x01" if mutable else
+              b"\x97\x02\x03\x92\x84\x98\x99\x01\x92\x84\x96\x96\x06custom\x86"
+              b"\x92\x84\x96\x96\x03tag\x86\x86\x97\x01")
+    first = _END[:-1].replace(b"\x00\x94\x84", b"\x00\x95\x84") if mutable else _END[:-1]
+    payload = text.encode()
+    units = len(text.encode("utf-16-le")) // 2
+    return ((_MUTABLE if mutable else _IMMUTABLE) + _integer(len(payload)) + payload
+            + first + suffix + _integer(units - 6) + b"\x86")
+
+
 class TypedBodyTests(unittest.TestCase):
     def test_exact_text(self):
         self.assertEqual(decode_body(_SAMPLE), "abc")
@@ -53,6 +67,21 @@ class TypedBodyTests(unittest.TestCase):
             with self.subTest(n=n):
                 self.assertEqual(decode_body(_archive("a" * n)), "a" * n)
         self.assertEqual(decode_body(_archive("🎉" * 32)), "🎉" * 32)
+
+    def test_trailing_reused_style(self):
+        for mutable in (False, True):
+            for text in ("0123456789", "abc 😄 https://example.invalid/", "a" * 150):
+                archive = _styled_archive(text, mutable)
+                self.assertEqual(decode_display_body(archive), (text, None))
+                self.assertIsNone(decode_body(archive[:-1]))
+                self.assertIsNone(decode_body(archive + b"extra"))
+                self.assertIsNone(decode_body(archive[:-4] + b"\x01\x02\x03\x86"))
+                self.assertIsNone(decode_body(archive[:-4] + b"\x97\x01\x00\x86"))
+
+    def test_unsupported_or_malformed_body(self):
+        self.assertEqual(decode_display_body(_SAMPLE[:-1]), (None, "parse_error"))
+        for item in (None, b"unknown format", b"junk" + _SAMPLE):
+            self.assertEqual(decode_display_body(item), (None, "unsupported_content"))
 
     def test_archive_cap(self):
         size = 65536 - (len(_archive("a" * 32768)) - 32768)

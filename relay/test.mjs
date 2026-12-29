@@ -361,7 +361,7 @@ const publicNames = {
   file_draft: 'prepare_attachment',
   submit_file: 'send_attachment',
 }
-const smsNames = { sms_draft: 'prepare_sms', submit_sms: 'send_sms' }
+const smsNames = { sms_draft: 'prepare_sms', submit_sms: 'send_sms', check_sms_send: 'check_sms_send' }
 // The fixtures describe the expected private job. Both views use the same
 // public tool and the view selector must never travel to the reader.
 const callInbox = (op, args, viewer = owner, settings = sending) =>
@@ -480,7 +480,7 @@ for (const t of catalog.tools) {
 }
 assert.deepEqual((await rpc('initialize', {}, '', sending)).serverInfo, {
   name: 'imessage',
-  version: '3.1.2',
+  version: '3.2.0',
 })
 assert.deepEqual((await rpc('server/discover', {}, '', sending)).capabilities, { tools: {}, events: {} })
 assert.deepEqual(await rpc('ping', {}, '', sending), {})
@@ -639,7 +639,8 @@ const jobCount = () => sql.prepare('SELECT n FROM job_count').get().n
 async function inboxResponse(op, args, fields, settings = sending) {
   const before = jobCount()
   const base = isScoped(op, args) ? scopedDefaults : defaults[op]
-  const expected = base ? { ...base, ...args } : args
+  const expected = base ? { ...base, ...args } : { ...args }
+  if (op === 'submit_sms') delete expected.watch_for_reply
   if (op === 'recent') delete expected.view
   asleep = async () => {
     const row = mailbox()
@@ -843,9 +844,15 @@ assert.deepEqual(
 )
 assert.ok(!JSON.stringify(smsCatalog).includes(code))
 for (const t of smsCatalog.tools.slice(14)) {
+  if (t.name === 'check_sms_send') {
+    assert.equal(t.annotations.readOnlyHint, true)
+    assert.deepEqual(t.inputSchema.required, ['correlation_id'])
+    assert.deepEqual(Object.keys(t.inputSchema.properties), ['correlation_id'])
+    continue
+  }
   const submits = t.name === 'send_sms'
   const expected = Object.keys(submits ? smsSubmission : smsProposal).sort()
-  assert.deepEqual(Object.keys(t.inputSchema.properties).sort(), expected)
+  assert.deepEqual(Object.keys(t.inputSchema.properties).sort(), submits ? [...expected, 'watch_for_reply'] : expected)
   assert.deepEqual([...t.inputSchema.required].sort(), expected)
   assert.equal(t.inputSchema.additionalProperties, false)
   assert.equal(t.inputSchema.properties.short_code.type, 'string')
@@ -963,26 +970,28 @@ error(
   await inboxResponse('draft', proposal, { error: 'sms_route_unavailable' }, smsSettings),
   'messages_unavailable',
 )
-async function checkSMSOutcomes(tools, submit) {
+function smsOutcome(res, correlation_id, status, extra = {}) {
+  const check = ['unverified', 'uncertain'].includes(status) ? { check_with: 'check_sms_send' } : {}
+  assert.deepEqual(success(res), { source: 'SMS', data: { status, correlation_id, ...check, ...extra } })
+}
+async function checkSMSOutcomes(tools, correlation, submit) {
   const tool = tools.find((t) => t.name === 'send_sms')
   assert.match(tool.description, /Only sent means Messages marked this exact new SMS as sent/)
   assert.match(tool.description, /Never claim delivery/)
   assert.match(tool.description, /unverified, uncertain or timeout, say sending is unconfirmed/)
   for (const status of ['sent', 'failed', 'unverified', 'blocked', 'uncertain'])
-    assert.deepEqual(success(await submit({ data: { status } })), { source: 'SMS', data: { status } })
-  assert.deepEqual(success(await submit({ data: { status: 'submitted' } })), {
-    source: 'SMS',
-    data: { status: 'unverified' },
-  })
+    smsOutcome(await submit({ data: { status } }), correlation, status)
+  smsOutcome(await submit({ data: { status: 'sent', message_id: 99 } }), correlation, 'sent', { message_id: 99 })
+  smsOutcome(await submit({ data: { status: 'submitted' } }), correlation, 'unverified')
   for (const status of ['delivered', 'Sent', 'pending', true, null, {}])
-    error(await submit({ data: { status } }), uncertain)
+    smsOutcome(await submit({ data: { status } }), correlation, 'uncertain')
   for (const status of ['submitted', 'sent', 'failed'])
-    error(await submit({ data: { status, short_code: code } }), uncertain)
+    smsOutcome(await submit({ data: { status, short_code: code } }), correlation, 'uncertain')
 }
-await checkSMSOutcomes(smsCatalog.tools, smsSubmit)
-error(await smsSubmit({ error: 'private_error' }), uncertain)
+await checkSMSOutcomes(smsCatalog.tools, smsSubmission.draft_id, smsSubmit)
+smsOutcome(await smsSubmit({ error: 'private_error' }), smsSubmission.draft_id, 'uncertain')
 const beforeSMSTimeout = jobCount()
-error(await callInbox('submit_sms', smsSubmission, owner, smsSettings), uncertain)
+smsOutcome(await callInbox('submit_sms', smsSubmission, owner, smsSettings), smsSubmission.draft_id, 'uncertain')
 assert.equal(jobCount(), beforeSMSTimeout + 1)
 assert.equal(mailbox(), undefined)
 console.log(
@@ -1006,6 +1015,12 @@ assert.deepEqual((await rpc('tools/list', {}, '', { ...generalSMS, BRIDGE_SMS_SH
 assert.deepEqual((await rpc('tools/list', {}, '', { ...sending, BRIDGE_SMS_SHORT_CODE: 'off' }, installed)).tools, catalog.tools)
 assert.deepEqual(generalCatalog.tools.slice(14).map((t) => t.name), Object.values(smsNames))
 for (const t of generalCatalog.tools.slice(14)) {
+  if (t.name === 'check_sms_send') {
+    assert.equal(t.annotations.readOnlyHint, true)
+    assert.deepEqual(t.inputSchema.required, ['correlation_id'])
+    assert.deepEqual(Object.keys(t.inputSchema.properties), ['correlation_id'])
+    continue
+  }
   const submits = t.name === 'send_sms'
   const { properties, required, additionalProperties } = t.inputSchema
   assert.equal(additionalProperties, false)
@@ -1014,6 +1029,7 @@ for (const t of generalCatalog.tools.slice(14)) {
     'recipient',
     'short_code',
     'text',
+    ...(submits ? ['watch_for_reply'] : []),
   ])
   assert.deepEqual(required, submits ? ['draft_id', 'text'] : ['text'])
   assert.equal(properties.short_code.pattern, '^[0-9]{4,6}$')
@@ -1102,7 +1118,7 @@ for (const destination of [
   assert.deepEqual(success(await generalDraft(args, data)), { source: 'SMS', data })
   assert.deepEqual(
     success(await inboxResponse('submit_sms', sendArgs, { data: { status: 'submitted' } }, generalSMS)),
-    { source: 'SMS', data: { status: 'unverified' } },
+    { source: 'SMS', data: { status: 'unverified', correlation_id: sendArgs.draft_id, check_with: 'check_sms_send' } },
   )
 }
 for (const contact of ['  Zoë ', '李明', 'Jo-Anne D’Angelo']) {
@@ -1129,14 +1145,47 @@ error(await generalDraft(phoneProposal, { ...phonePrepared, recipient: '+1202555
 error(await generalDraft(smsProposal, phonePrepared), 'messages_unavailable')
 error(await generalDraft(smsProposal, { ...smsPrepared, short_code: '55502' }), 'messages_unavailable')
 error(await inboxResponse('draft', proposal, { data: phonePrepared }, generalSMS), 'messages_unavailable')
-await checkSMSOutcomes(generalCatalog.tools, (fields) =>
+await checkSMSOutcomes(generalCatalog.tools, phoneSubmission.draft_id, (fields) =>
   inboxResponse('submit_sms', phoneSubmission, fields, generalSMS),
 )
 const beforePhoneTimeout = jobCount()
-error(await callInbox('submit_sms', phoneSubmission, owner, generalSMS), uncertain)
+smsOutcome(await callInbox('submit_sms', phoneSubmission, owner, generalSMS), phoneSubmission.draft_id, 'uncertain')
 assert.equal(jobCount(), beforePhoneTimeout + 1)
 assert.equal(mailbox(), undefined)
 console.log('PASS SMS by name, exact number or short code, exclusive configuration and validated replies')
+
+{
+  const correlation_id = phoneSubmission.draft_id
+  const query = { correlation_id }
+  const send = (data) => inboxResponse('submit_sms', { ...phoneSubmission, watch_for_reply: true }, { data }, generalSMS)
+  for (const watch_for_reply of [1, 'true', null])
+    error(await callInbox('submit_sms', { ...phoneSubmission, watch_for_reply }, owner, generalSMS), 'invalid_or_disabled_operation')
+  for (const args of [{}, { correlation_id: 'not-an-id' }, { ...query, text: exampleText }])
+    error(await callInbox('check_sms_send', args, owner, generalSMS), 'invalid_or_disabled_operation')
+  error(await callInbox('check_sms_send', query, 'wrong-owner', generalSMS), 'owner_required')
+  error(await callInbox('check_sms_send', query, owner, sending), 'invalid_or_disabled_operation')
+  const recheck = (data) => inboxResponse('check_sms_send', query, { data }, generalSMS)
+  for (const data of [{ status: 'sent' }, { status: 'sent', message_id: -1 }, { status: 'unverified', message_id: 99 },
+    { status: 'sent', message_id: 99, text: exampleText }, { status: 'delivered' }])
+    error(await recheck(data), 'messages_unavailable')
+  for (const status of ['unverified', 'unknown', 'failed'])
+    assert.deepEqual(success(await recheck({ status })), { source: 'SMS', data: { status, correlation_id } })
+  smsOutcome(await send({ status: 'unverified' }), correlation_id, 'unverified', { watch_status: 'not_started' })
+  const receipt = { status: 'sent', message_id: 99 }
+  assert.deepEqual(success(await recheck(receipt)), { source: 'SMS', data: { ...receipt, correlation_id } })
+  const { data } = success(await send(receipt))
+  assert.equal(data.watch_status, 'pending')
+  assert.equal(data.message_id, 99)
+  assert.equal(data.correlation_id, correlation_id)
+  assert.equal(data.watch_expires_at, time + 300000)
+  const row = sql.prepare('SELECT * FROM bridge_watches WHERE id=?').get(data.watch_id)
+  const pinned = open('watch', row.packet)
+  assert.deepEqual(pinned.selector, { after_id: 99 })
+  assert.equal(pinned.data.service, 'sms')
+  assert.ok(!JSON.stringify(pinned).includes(exampleRecipient))
+  assert.equal(success(await call('cancel_reply', { watch_id: data.watch_id })).data.status, 'cancelled')
+  console.log('PASS isolated SMS correlation, late confirmation and optional single-send watch')
+}
 
 // Reads work with sending disabled. Explicit service selectors reach the
 // device unchanged. Default iMessage jobs retain their original wire shape.
@@ -1897,6 +1946,25 @@ console.log('PASS scoped attachments, encrypted multi-part transfer, verified fi
   assert.equal(received.data.status, 'received')
   assert.deepEqual(received.data.messages, carrierReply.messages)
   assert.ok(!JSON.stringify(watchRow(firstWatch.watch_id)).includes('Fixture text'))
+  assert.ok(watchRow(firstWatch.watch_id).due > time)
+  time += 2000
+  const later = [
+    { ...carrierReply.messages[0], id: 102, text: '[no displayable text]', text_status: 'parse_error' },
+    { ...carrierReply.messages[0], id: 103, text: 'Second question' },
+  ]
+  const tail = await snapshot({ after_id: 101, service: 'sms', chat_id: 7 })
+  await tail({ data: { anchor_id: 101, messages: later, truncated: false } })
+  const burst = await statusOf(firstWatch.watch_id)
+  assert.equal(burst.anchor_id, 99)
+  assert.deepEqual(burst.messages, [...carrierReply.messages, ...later])
+  time += 1100
+  const overflow = await snapshot({ after_id: 103, service: 'sms', chat_id: 7 })
+  await overflow({ data: { anchor_id: 103, messages: Array.from({ length: 20 },
+    (_, i) => ({ ...later[1], id: 104 + i })), truncated: false } })
+  const capped = await statusOf(firstWatch.watch_id)
+  assert.equal(capped.messages.length, 20)
+  assert.equal(capped.truncated, true)
+  assert.equal(capped.next_after_id, capped.messages.at(-1).id)
   assert.equal(watchRow(firstWatch.watch_id).due, null)
   assert.equal((await stop(firstWatch.watch_id)).status, 'cancelled')
   assert.ok(!JSON.stringify(open('watch', watchRow(firstWatch.watch_id).packet)).includes('Fixture text'))
@@ -1904,6 +1972,9 @@ console.log('PASS scoped attachments, encrypted multi-part transfer, verified fi
   for (const data of [
     { ...replyPage, anchor_id: 100 }, { ...replyPage, extra: 'ignored' }, carrierReply,
     { ...replyPage, messages: [incomingRow, incomingRow] },
+    { ...replyPage, messages: [incomingRow, { ...incomingRow, id: 102, chat_id: 8 }] },
+    { ...replyPage, messages: [{ ...incomingRow, text_status: 'sensitive_redaction' }] },
+    { ...replyPage, messages: [{ ...incomingRow, text_status: 'bad' }] },
     ...[{ id: 99 }, { id: 98 }, { chat_id: 8 }, { chat_id: undefined }, { from_me: true },
         { send_status: 'delivered' }].map((change) => ({ ...incomingRow, ...change }))
       .map((row) => ({ ...replyPage, messages: [row] })),

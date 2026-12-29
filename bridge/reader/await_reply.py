@@ -1,4 +1,4 @@
-"""Wait for the first incoming message following one pinned conversation cursor."""
+"""Return the earliest page of incoming messages after one pinned conversation cursor."""
 
 from pathlib import Path
 import time
@@ -11,6 +11,7 @@ else:
 
 _MISSING = {"error": "anchor_not_found"}
 _FAILED = {"error": "read_failed"}
+_PAGE_SIZE = 20
 
 
 def _valid(args):
@@ -77,7 +78,7 @@ def await_reply(db: Path, args: dict, resources: Path) -> dict:
         if anchor is None or (pinned is not None and anchor != pinned):
             return _MISSING
         rows, more = store.messages("inbox_recent", {"chat_id": anchor[2], "direction": "received"},
-                                    1, deadline, after=anchor[:2])
+                                    _PAGE_SIZE, deadline, after=anchor[:2])
         if not rows and more:
             return _FAILED
         return anchor, rows, more
@@ -89,8 +90,9 @@ def await_reply(db: Path, args: dict, resources: Path) -> dict:
                 return _MISSING if data == _MISSING else _FAILED
             pinned, rows, more = data
             if rows:
-                # Resolve the sender once, after the database has been closed.
-                page = _render(rows, more, False, 1, None, resources)
+                # Resolve all senders in one batch after closing the database.
+                # The inbox renderer also truncates at its UTF-8 byte budget.
+                page = _render(rows, more, False, _PAGE_SIZE, None, resources)
                 return {"anchor_id": pinned[0], **page}
             remaining = stop - time.monotonic()
             if remaining <= 0.015:

@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from bridge.reader.inbox import inbox
-from bridge.reader.tests.test_typed_body import _archive
+from bridge.reader.tests.test_typed_body import _archive, _styled_archive
 
 
 class InboxTests(unittest.TestCase):
@@ -140,6 +140,37 @@ class InboxTests(unittest.TestCase):
         default = self.read("recent", chat_id=1)["messages"]
         self.assertEqual([m["id"] for m in default], [4])
         self.assertFalse({"service", "send_status"} & default[0].keys())
+
+    def test_sms_attributed_body_fallback_and_unreadable_reasons(self):
+        question = "Please choose an option to continue."
+        self.add(1, service="SMS", text="\ufffc \n", attributedBody=_styled_archive(question))
+        self.add(2, service="SMS", text="verification code 123456", attributedBody=_archive("fallback"))
+        self.add(3, service="SMS", text=None, attributedBody=b"unknown format")
+        self.add(4, service="SMS", text=None, attributedBody=_archive("truncated")[:-1])
+        self.add(5, service="SMS", text=None, attributedBody=_styled_archive("passcode 321654", True))
+        self.add(6, service="SMS", text=None, attributedBody=_archive("\ufffc"))
+        self.add(7, service="SMS", text="valid", attributedBody=_archive("fallback"))
+        self.conn.execute("UPDATE message SET text=CAST(x'61FF62' AS TEXT) WHERE ROWID=7")
+        before = self.db.read_bytes()
+        for op, args in (("history", {"chat_id": 1}), ("unread", {}), ("recent", {"limit": 10})):
+            page = self.read(op, service="sms", **args)
+            items = page["messages"]
+            self.assertEqual([item.get("text_status") for item in items], [
+                "parse_error", "unsupported_content", "sensitive_redaction", "parse_error",
+                "unsupported_content", "sensitive_redaction", None])
+            self.assertEqual(items[-1]["text"], question)
+            for row in items[:-1]:
+                expected = ("[sensitive message hidden]" if row["text_status"] == "sensitive_redaction"
+                            else "[no displayable text]")
+                self.assertEqual(row["text"], expected)
+            for hidden in ("123456", "321654", "fallback", "unknown format", "custom"):
+                self.assertNotIn(hidden, str(page))
+        preview = self.read("conversations", service="sms")["chats"][0]["preview"]
+        self.assertEqual(preview["text_status"], "parse_error")
+        for token in ("123456", "321654", "fallback", "custom", "displayable", "unknown format"):
+            self.assertEqual(self.read("search", service="sms", query=token)["messages"], [])
+        self.assertEqual(self.read("search", service="sms", query="option")["messages"][0]["id"], 1)
+        self.assertEqual(before, self.db.read_bytes())
 
     def test_sms_ambiguous_or_inconsistent_address_never_falls_back(self):
         self.add(1, service="SMS")

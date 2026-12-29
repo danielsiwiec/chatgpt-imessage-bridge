@@ -127,6 +127,8 @@ In a fresh chat, ask ChatGPT to [prepare an SMS](tools.md#reviewing-an-sms) and 
 
 ## Upgrading to files and reply watches
 
+For SMS receipts, reply batches and unreadable-message explanations, update both the Mac app and the relay to the versions in this checkout. Preserve the existing SMS settings. Verify that `check_sms_send` appears in an SMS-enabled session. No new migration is required after `0002_registration.sql`.
+
 If the Mac app already supports reply watches, upgrade the relay alone for registration diagnostics. Include `0002_registration.sql` alongside the earlier migrations. It adds one nullable column to the watch table. Preserve applied migrations, secrets, project and user binding.
 
 For older installations, update both the signed Mac app and the private relay. Full Disk Access is needed for the local attachment directory. Sending uses the existing Messages automation grant and service settings. Start a fresh ChatGPT conversation after tool discovery refreshes.

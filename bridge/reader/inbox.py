@@ -12,13 +12,13 @@ import unicodedata
 if __package__:
     from .attachments import AttachmentIndex
     from .database import _columns, _EMAIL, _event_conditions, _join_table, _read_only, _REQUIRED
-    from .display import clean_text, stamp
-    from .typed_body import decode_body
+    from .display import display_text, stamp
+    from .typed_body import decode_display_body
 else:
     from attachments import AttachmentIndex
     from database import _columns, _EMAIL, _event_conditions, _join_table, _read_only, _REQUIRED
-    from display import clean_text, stamp
-    from typed_body import decode_body
+    from display import display_text, stamp
+    from typed_body import decode_display_body
 
 
 _FIELDS = {
@@ -90,6 +90,20 @@ def _valid(op, args):
 
 def _fold(text):
     return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text).casefold())
+
+
+def _message_text(raw, archive, encoding):
+    # Never fall through to a second representation after redaction or
+    # decoding failure. Placeholder-only text can accompany a real body.
+    if raw:
+        try:
+            value, reason = display_text(raw.decode(encoding))
+        except UnicodeDecodeError:
+            return "[no displayable text]", "parse_error"
+        if reason != "unsupported_content":
+            return value, reason
+    value, reason = decode_display_body(archive)
+    return ("[no displayable text]", reason) if reason else display_text(value)
 
 
 def _name(value):
@@ -336,7 +350,11 @@ class _Store:
         body = "NULL"
         encoded = "0"
         if "attributedbody" in self.cols:
-            encoded = """(m.text IS NULL OR m.text='') AND typeof(m.attributedBody)='blob'
+            trim_codes = ",".join(str(ord(c)) for c in trim)
+            encoded = f"""(m.text IS NULL OR (typeof(m.text)='text'
+                         AND length(CAST(m.text AS BLOB))<=65536
+                         AND length(trim(m.text, char({trim_codes})))=0))
+                         AND typeof(m.attributedBody)='blob'
                          AND length(m.attributedBody) BETWEEN 1 AND 65536"""
             body = f"CASE WHEN {encoded} THEN m.attributedBody END"
             if "cache_has_attachments" in self.cols:
@@ -412,9 +430,10 @@ class _Store:
         visible, trim, body = self.content_filter()
         conditions.append(visible)
         params.append(trim)
-        # An attachment can make a row eligible even when its body is invalid.
+        # Decode bytes per row so one invalid TEXT value cannot discard a page.
+        encoding = self.conn.execute("PRAGMA main.encoding").fetchone()[0]
         raw = """CASE WHEN typeof(m.text)='text' AND length(CAST(m.text AS BLOB)) BETWEEN 1 AND 65536
-                 THEN m.text END"""
+                 THEN CAST(m.text AS BLOB) END"""
         read = "m.is_read" if "is_read" in self.cols else "NULL"
         source = "CASE WHEN m.is_from_me=0 THEN m.handle_id END" if "handle_id" in self.cols else "NULL"
         query = _fold(args["query"]) if op == "inbox_search" else None
@@ -448,15 +467,16 @@ class _Store:
                     f"SELECT {fields} FROM main.message m WHERE m.ROWID=?", row
                 ).fetchone()
             mid, mine, date, raw, encoded, read_flag, handle_id, send_status = row
-            text = clean_text(raw or decode_body(encoded) or "")
-            if query and (text in ("[sensitive message hidden]", "[no displayable text]")
-                          or query not in _fold(text)):
+            text, reason = _message_text(raw, encoded, encoding)
+            if query and (reason or query not in _fold(text)):
                 continue
             sender = self.sender(handle_id) if not mine else None
             item = {"id": mid, "from_me": bool(mine), "sent_at": stamp(date), "text": text}
             item.update(self.files.describe(mid))
-            if "attachments" in item and text == "[no displayable text]":
+            if "attachments" in item and reason in ("unsupported_content", "parse_error"):
                 item["text"] = "[Attachment]"
+            elif reason:
+                item["text_status"] = reason
             if self.sms:
                 item["service"] = "sms"
                 if mine:

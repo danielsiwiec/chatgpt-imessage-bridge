@@ -151,6 +151,12 @@ struct Enrollment {
     }
 
     static func validInbox(_ op: String, _ args: Object) -> Bool {
+        if op == "check_sms_send" {
+            guard DraftBook.smsPolicy != .disabled, args.count == 1,
+                let id = args["correlation_id"] as? String
+            else { return false }
+            return UUID(uuidString: id)?.uuidString.lowercased() == id
+        }
         if op == "await_reply" {
             guard Set(args.keys).isSubset(of: ["service", "after_id", "chat_id", "wait_ms"]),
                 let service = args["service"] as? String, ["imessage","sms"].contains(service),
@@ -294,7 +300,7 @@ struct Enrollment {
         }
         let sms = args["service"] as? String == "sms"
         var messageFields: Set<String> = ["id", "from_me", "text", "sent_at", "unread", "sender", "sender_name"]
-        messageFields.formUnion(["attachments", "attachments_truncated"])
+        messageFields.formUnion(["attachments", "attachments_truncated", "text_status"])
         if sms { messageFields.formUnion(["service", "send_status"]) }
         if !grouped { messageFields.formUnion(["chat_id", "chat_name", "peer"]) }
         var chats = Set<Int64>()
@@ -336,6 +342,16 @@ struct Enrollment {
                 let text = message["text"] as? String,
                 (1...(grouped ? 240 : 1501)).contains(text.unicodeScalars.count)
             else { throw BridgeError.invalid }
+            if let status = message["text_status"] {
+                switch status as? String {
+                case "sensitive_redaction" where text == "[sensitive message hidden]":
+                    break
+                case "unsupported_content" where text == "[no displayable text]",
+                     "parse_error" where text == "[no displayable text]":
+                    break
+                default: throw BridgeError.invalid
+                }
+            }
             if let status = message["send_status"] {
                 guard sms, mine.boolValue, let value = status as? String,
                     ["sent", "delivered", "unknown"].contains(value)
@@ -373,7 +389,7 @@ struct Enrollment {
         var result: Object = ["ticket": ticket, "deadline": deadline]
         do {
             let reply: Object
-            if ["draft", "submit_draft", "sms_draft", "submit_sms", "file_draft", "submit_file"].contains(op) {
+            if ["draft", "submit_draft", "sms_draft", "submit_sms", "check_sms_send", "file_draft", "submit_file"].contains(op) {
                 reply = drafts?.execute(op, args, deadline: deadline) ?? ["error": "scope_disabled"]
             } else if op == "await_reply" {
                 var query = args
@@ -388,15 +404,27 @@ struct Enrollment {
                     var page = reply
                     guard let anchor = Self.positiveID(page.removeValue(forKey: "anchor_id")),
                         args["after_id"] == nil || anchor == Self.positiveID(args["after_id"]),
-                        let rows = page["messages"] as? [Object], rows.count <= 1
+                        let rows = page["messages"] as? [Object], rows.count <= 20,
+                        !rows.isEmpty || page["truncated"] as? Bool == false
                     else { throw BridgeError.invalid }
-                    if let first = rows.first {
-                        guard let next = Self.positiveID(first["id"]), next > anchor,
-                            Self.positiveID(first["chat_id"]) != nil else { throw BridgeError.invalid }
+                    // Even when only the anchor was supplied, every reply must
+                    // belong to one chat. Date order can differ from insert order.
+                    if query["chat_id"] == nil, let first = rows.first {
+                        guard let chat = Self.positiveID(first["chat_id"]) else { throw BridgeError.invalid }
+                        query["chat_id"] = chat
                     }
                     query["direction"] = "received"
-                    query["limit"] = 1
+                    query["limit"] = 20
                     try Self.validateInboxPage("recent", query, page)
+                    let formatter = ISO8601DateFormatter()
+                    var previous = Date.distantPast
+                    for row in rows {
+                        guard let id = Self.positiveID(row["id"]), id > anchor,
+                            let stamp = row["sent_at"] as? String,
+                            let date = formatter.date(from: stamp), date >= previous
+                        else { throw BridgeError.invalid }
+                        previous = date
+                    }
                 }
             } else if op == "attachment_chunk" {
                 reply = try read(op, args)

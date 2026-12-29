@@ -16,6 +16,7 @@ else:
 _ADDRESS = re.compile(r"[0-9]{4,6}|\+[1-9][0-9]{6,14}")
 _HEX = re.compile(r"[0-9a-f]{64}")
 _AFTER = {"address", "since_ms", "watermark", "store", "sha256", "wait_ms"}
+_MAX_ID = 2**53 - 1
 _EPOCH_MS = 978307200000
 
 
@@ -88,7 +89,7 @@ def _candidate(conn, args, deadline):
         FROM main.message m
         CROSS JOIN main.chat_message_join j ON j.message_id=m.ROWID
         CROSS JOIN main.chat c ON c.ROWID=j.chat_id
-        WHERE m.ROWID>? AND typeof(m.is_from_me)='integer' AND m.is_from_me=1
+        WHERE m.ROWID>? AND m.ROWID<=? AND typeof(m.is_from_me)='integer' AND m.is_from_me=1
           AND typeof(j.message_id)='integer' AND typeof(j.chat_id)='integer'
           AND c.ROWID>0 AND c.style=45 AND typeof(c.style)='integer'
           AND (c.chat_identifier IS NULL OR c.chat_identifier='' OR c.chat_identifier COLLATE BINARY=?)
@@ -103,7 +104,8 @@ def _candidate(conn, args, deadline):
           AND (SELECT count(*) FROM main.chat_message_join x WHERE x.message_id=m.ROWID)=1
           AND {' AND '.join(checks)}
         LIMIT 2
-    """, [addr, *guids[:2], args["watermark"]] + [addr, *guids] * 2).fetchall()
+    """, [addr, *guids[:2], args["watermark"], args.get("through_id", _MAX_ID)]
+         + [addr, *guids] * 2).fetchall()
     # A second possible submission makes attribution unsafe. No projections
     # of unrelated bodies or arbitrary identifiers, even for diagnostics.
     result = {"status": "unverified", "count": len(rows)}
@@ -131,7 +133,7 @@ def _candidate(conn, args, deadline):
                   finished=flag(finished), sent=flag(sent), delivered=flag(delivered_flag), match=match)
     if match and service == "SMS" and sms_chat and result["error_code"] is not None:
         if not error and result["finished"] and result["sent"]:
-            result["status"] = "sent"
+            result.update(status="sent", message_id=mid)
         elif error and result["sent"] is False and not result["delivered"]:
             result["status"] = "failed"
     return result
@@ -146,11 +148,13 @@ def observe(db: Path, args: dict) -> dict:
     """Local diagnostics only. Poll fresh snapshots without keeping a WAL read lock."""
     unknown = {"status": "unverified"}
     try:
-        if (not _valid_address(args) or set(args) != _AFTER
+        if (not _valid_address(args) or set(args) not in (_AFTER, _AFTER | {"through_id"})
                 or any(type(args[k]) is not str or not _HEX.fullmatch(args[k]) for k in ("store", "sha256"))
                 or type(args["since_ms"]) is not int or not 0 <= _now() - args["since_ms"] <= 900_000
                 or type(args["wait_ms"]) is not int or not 0 <= args["wait_ms"] <= 4000
-                or type(args["watermark"]) is not int or not 0 <= args["watermark"] < 2**63 - 1):
+                or type(args["watermark"]) is not int or not 0 <= args["watermark"] < _MAX_ID
+                or ("through_id" in args and (type(args["through_id"]) is not int
+                    or not args["watermark"] < args["through_id"] <= _MAX_ID))):
             return unknown
         stop = time.monotonic() + args["wait_ms"] / 1000
         # Allow a single bounded read even for a non-polling status check.
@@ -176,9 +180,12 @@ def sms_receipt(db: Path, args: dict) -> dict:
             if _valid_address(args):
                 store = _store(db)
                 result = _read_only(db, lambda conn: _baseline(conn, store))
-                if "error" not in result and store == _store(db):
+                if "error" not in result and result["watermark"] < _MAX_ID and store == _store(db):
                     return result
         except Exception:
             pass
         return {"error": "unavailable"}
-    return {"status": observe(db, args)["status"]}
+    result = observe(db, args)
+    if result["status"] == "sent":
+        return {"status": "sent", "message_id": result["message_id"]}
+    return {"status": result["status"]}

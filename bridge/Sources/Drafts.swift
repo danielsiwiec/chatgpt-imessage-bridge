@@ -55,6 +55,15 @@ final class DraftBook {
         let expires: Int64
     }
     private var drafts: [String: Draft] = [:]
+    // A consumed draft ID can identify a read-only receipt, never another
+    // send. Store the original database boundary and digest, not the text.
+    private struct SMSAttempt {
+        var query: Object
+        let expires: Int64
+        var verifiedID: Int?
+    }
+    private var smsAttempts: [String: SMSAttempt] = [:]
+    private static let maximumID = 9_007_199_254_740_991
     var upload: Upload?
     var pendingFile: PendingFile?
     let fileHome: URL
@@ -92,6 +101,7 @@ final class DraftBook {
         if let upload, upload.expires <= t { self.upload = nil }
         if let pendingFile, pendingFile.expires <= t { self.pendingFile = nil }
         drafts = drafts.filter { $0.value.expires > t }
+        smsAttempts = smsAttempts.filter { $0.value.expires > t }
     }
 
     // Recipient strings travel only as data. The reviewed projection forbids
@@ -204,6 +214,9 @@ final class DraftBook {
         let invalid = ["error": "invalid_arguments"]
         let expired = ["error": "draft_unavailable"]
         guard Enrollment.validInbox(op, args), now() < deadline else { return invalid }
+        if op == "check_sms_send", let id = args["correlation_id"] as? String {
+            return verifySMS(id, deadline: deadline, wait: 750)
+        }
         if op == "file_draft" {
             drafts.removeAll()
             pendingFile = nil
@@ -255,7 +268,7 @@ final class DraftBook {
             live == d.route, now() + 500 < end
         else { return ["status": "blocked"] }
         if let sms = live.sms {
-            return ["status": submitSMS(live, sms.address, d.text, end, deadline)]
+            return submitSMS(id, live, sms.address, d.text, end, deadline)
         }
         do {
             return ["status": try attempt(live, d.text, end) ? "submitted" : "blocked"]
@@ -265,34 +278,65 @@ final class DraftBook {
     // A returned Apple event alone says nothing about the outgoing record.
     // Take the baseline before the sole send. Only read-only checks may poll.
     private func submitSMS(
-        _ route: Route, _ address: String, _ text: String, _ expires: Int64, _ deadline: Int64
-    ) -> String {
+        _ id: String, _ route: Route, _ address: String, _ text: String, _ expires: Int64, _ deadline: Int64
+    ) -> Object {
         let start = now()
         guard var query = try? smsReceipt(["address": address]),
             Set(query.keys) == ["watermark", "since_ms", "store"],
-            let watermark = query["watermark"] as? NSNumber, CFGetTypeID(watermark) != CFBooleanGetTypeID(),
-            !CFNumberIsFloatType(watermark), watermark.int64Value >= 0,
+            let watermark = FileContract.number(query["watermark"], 0...(Self.maximumID - 1)),
             let since = query["since_ms"] as? NSNumber, CFGetTypeID(since) != CFBooleanGetTypeID(),
             !CFNumberIsFloatType(since), since.int64Value >= start, since.int64Value <= now(),
             let store = query["store"] as? String,
             store.range(of: #"\A[a-f0-9]{64}\z"#, options: .regularExpression) != nil,
             now() + 500 < expires, now() + 2500 < deadline
-        else { return "blocked" }
+        else { return ["status": "blocked"] }
 
         query["address"] = address
         query["sha256"] = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        // The next preflight closes the previous attempt's row range. This
+        // prevents a later SMS to the same number from verifying an older one.
+        for (key, prior) in smsAttempts where prior.verifiedID == nil
+            && prior.query["through_id"] == nil && prior.query["address"] as? String == address
+            && prior.query["store"] as? String == store {
+            smsAttempts[key]?.query["through_id"] = watermark
+        }
+        if smsAttempts.count >= 128, let oldest = smsAttempts.min(by: { $0.value.expires < $1.value.expires }) {
+            smsAttempts.removeValue(forKey: oldest.key)
+        }
+        smsAttempts[id] = SMSAttempt(query: query, expires: since.int64Value + 900_000)
         do {
-            guard try attempt(route, text, expires) else { return "blocked" }
+            guard try attempt(route, text, expires) else {
+                smsAttempts.removeValue(forKey: id)
+                return ["status": "blocked"]
+            }
         } catch {
             // Even a timed-out Apple event can complete. Check the same
             // baseline exactly as for an acknowledgement. Never send again.
         }
+        return verifySMS(id, deadline: deadline, wait: 3500)
+    }
+
+    private func verifySMS(_ id: String, deadline: Int64, wait: Int64) -> Object {
+        guard let record = smsAttempts[id], record.expires > now(),
+            let address = record.query["address"] as? String, Self.allowedSMS(address)
+        else { return ["status": "unknown"] }
+        if let mid = record.verifiedID { return ["status": "sent", "message_id": mid] }
+        let uncertain = ["status": "unverified"]
         let budget = deadline - now() - 1600
-        guard budget >= 0 else { return "unverified" }
-        query["wait_ms"] = min(3500, budget)
-        guard let proof = try? smsReceipt(query), proof.count == 1,
-            let result = proof["status"] as? String, ["sent", "failed"].contains(result)
-        else { return "unverified" }
-        return result
+        let high = record.query["through_id"] as? Int ?? Self.maximumID
+        guard budget >= 0, let low = FileContract.number(record.query["watermark"], 0...(Self.maximumID - 1)),
+            low < high else { return uncertain }
+        var query = record.query
+        query["wait_ms"] = min(wait, budget)
+        guard let proof = try? smsReceipt(query), let result = proof["status"] as? String
+        else { return uncertain }
+        if result == "failed" && proof.count == 1 { return ["status": "failed"] }
+        guard result == "sent", proof.count == 2,
+            let mid = FileContract.number(proof["message_id"], (low + 1)...high)
+        else { return uncertain }
+        // A successful proof remains specific to its original row even when
+        // other sends or database deletions follow. It says nothing about delivery.
+        smsAttempts[id]?.verifiedID = mid
+        return ["status": "sent", "message_id": mid]
     }
 }

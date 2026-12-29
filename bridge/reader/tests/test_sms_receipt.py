@@ -61,8 +61,12 @@ class ReceiptTests(unittest.TestCase):
             self.conn.execute("INSERT INTO chat_message_join VALUES (?,?)", (chat, mid))
         return mid
 
-    def check(self, expected="unverified", **overrides):
-        self.assertEqual(sms_receipt(self.db, {**self.args, **overrides}), {"status": expected})
+    def check(self, expected="unverified", message_id=None, **overrides):
+        proof = {"status": expected}
+        if expected == "sent":
+            self.assertIsNotNone(message_id)
+            proof["message_id"] = message_id
+        self.assertEqual(sms_receipt(self.db, {**self.args, **overrides}), proof)
 
     def test_id_time_and_ambiguity(self):
         self.assertEqual(self.args["watermark"], 1)
@@ -70,8 +74,8 @@ class ReceiptTests(unittest.TestCase):
         self.add(date=1)
         self.check()
         self.args = self.baseline(self.address)
-        self.add()
-        self.check("sent")
+        mid = self.add()
+        self.check("sent", mid)
         self.add()
         self.check()
         self.assertEqual(observe(self.db, self.args), {"count": 2, "status": "unverified"})
@@ -79,9 +83,9 @@ class ReceiptTests(unittest.TestCase):
     def test_full_number_unified_chat_timestamp_units_and_archived_text(self):
         for divisor in [1, 1000, 10**6, 10**9]:
             self.args = self.baseline("+12025550123")
-            self.add(chat=3, handle_id=3, is_delivered=1, text=None, attributedBody=_archive(self.body),
-                     date=(time.time_ns() - 978307200 * 10**9) // divisor)
-            self.check("sent")
+            mid = self.add(chat=3, handle_id=3, is_delivered=1, text=None, attributedBody=_archive(self.body),
+                           date=(time.time_ns() - 978307200 * 10**9) // divisor)
+            self.check("sent", mid)
 
     def test_no_false_success(self):
         for fields in [{"is_from_me": 0}, {"service": "iMessage"}, {"service": "RCS"}, {"service": "sms"},
@@ -121,18 +125,39 @@ class ReceiptTests(unittest.TestCase):
         self.assertNotIn(self.address, str(result))
 
     def test_post_uses_fresh_snapshots(self):
-        self.add(is_sent=0, is_finished=0)
+        mid = self.add(is_sent=0, is_finished=0)
         def finish(_):
             self.conn.execute("UPDATE message SET is_sent=1,is_finished=1")
         with patch("bridge.reader.sms_receipt.time.sleep", side_effect=finish) as sleep:
-            self.check("sent", wait_ms=1000)
+            self.check("sent", mid, wait_ms=1000)
             sleep.assert_called_once()
+
+    def test_recheck_between_two_sends_to_same_address(self):
+        first = self.add(is_sent=0, is_finished=0)
+        self.check()
+        later = self.baseline(self.address)
+        second = self.add()
+        self.assertEqual(sms_receipt(self.db, later), {"status": "sent", "message_id": second})
+        self.check(through_id=later["watermark"])
+        self.conn.execute("UPDATE message SET is_sent=1,is_finished=1 WHERE ROWID=?", (first,))
+        self.check("sent", first, through_id=later["watermark"])
+        self.check()  # Two identical texts without a boundary are ambiguous.
+        self.check(through_id=second)
+        self.conn.execute("UPDATE message SET text='other' WHERE ROWID=?", (first,))
+        self.check(through_id=later["watermark"])
+
+    def test_no_id_from_failed_or_out_of_range_rows(self):
+        self.add(ROWID=2**53)
+        self.check()
+        self.assertEqual(sms_receipt(self.db, {"address": self.address}), {"error": "unavailable"})
 
     def test_invalid_inputs_inaccessible_or_changed_store(self):
         self.add()
         for invalid in [{"address": "551"}, {"address": " 00551"}, {"store": "0" * 64},
                         {"since_ms": 0}, {"watermark": False}, {"wait_ms": True},
-                        {"wait_ms": 4001}, {"wait_ms": -1}, {"sha256": ""}, {"extra": 1}]:
+                        {"through_id": True}, {"through_id": 2**53}, {"through_id": 2.0},
+                        {"through_id": self.args["watermark"]}, {"wait_ms": 4001},
+                        {"wait_ms": -1}, {"sha256": ""}, {"extra": 1}]:
             self.check(**invalid)
         self.assertEqual(sms_receipt(self.db, {"address": "bad"}), {"error": "unavailable"})
         self.conn.execute("DROP TABLE chat_handle_join")

@@ -1,5 +1,6 @@
 """Read-only reply checks against synthetic conversations and mock contact names."""
 
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -53,7 +54,7 @@ class AwaitReplyTests(unittest.TestCase):
     def wait(self, **args):
         return await_reply(self.db, {"service": "imessage", "wait_ms": 0, **args}, self.resources)
 
-    def test_first_reply_excludes_backfill_reactions_cross_chat_and_outgoing(self):
+    def test_replies_exclude_backfill_reactions_cross_chat_and_outgoing(self):
         self.add(1, date=999)
         self.sent(2, date=9)
         self.add(3, date=8)
@@ -67,9 +68,10 @@ class AwaitReplyTests(unittest.TestCase):
         self.add(10, text="second")
         before = self.db.read_bytes()
         result = self.wait(after_id=2)
-        self.assertTrue(result["truncated"])
+        self.assertFalse(result["truncated"])
         self.assertEqual(result["anchor_id"], 2)
-        self.assertEqual(len(result["messages"]), 1)
+        self.assertEqual([(m["id"], m["text"]) for m in result["messages"]],
+                         [(8, "first"), (10, "second")])
         row = result["messages"][0]
         self.assertEqual((row["id"], row["chat_id"], row["text"], row["sender_name"]),
                          (8, 1, "first", "Alex Example"))
@@ -77,10 +79,64 @@ class AwaitReplyTests(unittest.TestCase):
         self.assertTrue(row["unread"])
         self.assertEqual(before, self.db.read_bytes())
         self.assertNotIn("outgoing", str(result))
-        self.assertNotIn("second", str(result))
         self.assertNotIn("+12025550123", str(result))
         self.assertEqual(self.wait(after_id=8, chat_id=1)["messages"][0]["id"], 10)
         self.assertEqual(self.wait(chat_id=1)["anchor_id"], 9)
+
+    def test_sms_burst_includes_later_question_and_preserves_anchor(self):
+        self.sent(1, date=10, service="SMS")
+        self.add(2, date=10, service="SMS", text="verification code 123456")
+        initial = self.wait(chat_id=1, service="sms")
+        self.assertEqual(initial["anchor_id"], 1)
+        self.assertEqual(initial["messages"][0]["text"], "[sensitive message hidden]")
+        self.sent(3, date=10, service="SMS")
+        self.add(4, date=10, service="SMS", text="Which item?")
+        self.add(5, date=11, service="SMS", text=None, attributedBody=_archive("Any details?"))
+        result = self.wait(after_id=initial["anchor_id"], chat_id=1, service="sms")
+        self.assertFalse(result["truncated"])
+        self.assertEqual([(m["id"], m["text"]) for m in result["messages"]], [
+            (2, "[sensitive message hidden]"), (4, "Which item?"), (5, "Any details?"),
+        ])
+        self.assertNotIn("123456", str(result))
+
+    def test_group_burst_resolves_all_senders_once_in_chronological_order(self):
+        self.conn.execute("INSERT INTO handle VALUES (2, '+12025550124')")
+        self.lookup.return_value = ({"+12025550123": "Alex Example", "+12025550124": "Sam Example"}, set())
+        self.sent(1, chat=2)
+        self.add(2, chat=2, date=4, handle_id=2, text="Later")
+        self.add(3, chat=2, date=2, text="Earlier")
+        result = self.wait(after_id=1)
+        self.lookup.assert_called_once()
+        self.assertEqual([(m["text"], m["sender_name"]) for m in result["messages"]],
+                         [("Earlier", "Alex Example"), ("Later", "Sam Example")])
+        self.assertNotIn("+12025550", str(result))
+
+    def test_sms_page_boundary_for_same_second_replies(self):
+        self.sent(1, date=1, service="SMS")
+        for mid in range(2, 24):
+            self.add(mid, date=1, service="SMS")
+        page = self.wait(after_id=1, service="sms")
+        self.assertTrue(page["truncated"])
+        self.assertEqual([m["id"] for m in page["messages"]], list(range(2, 22)))
+        next_page = self.wait(after_id=page["messages"][-1]["id"], service="sms")
+        self.assertFalse(next_page["truncated"])
+        self.assertEqual([m["id"] for m in next_page["messages"]], [22, 23])
+
+    def test_long_replies_truncate_by_byte_budget_without_skipping_messages(self):
+        self.sent(1)
+        for mid in range(2, 12):
+            self.add(mid, text="😀" * 1500)
+        cursor, ids = 1, []
+        while True:
+            result = self.wait(after_id=cursor)
+            self.assertLess(len(json.dumps(result, ensure_ascii=False).encode("utf-8")), 32768)
+            self.assertTrue(0 < len(result["messages"]) < 10)
+            ids.extend(m["id"] for m in result["messages"])
+            self.assertGreater(ids[-1], cursor)
+            cursor = ids[-1]
+            if not result["truncated"]:
+                break
+        self.assertEqual(ids, list(range(2, 12)))
 
     def test_pin_before_sleep_refresh_and_resolve_only_once(self):
         self.sent(1)

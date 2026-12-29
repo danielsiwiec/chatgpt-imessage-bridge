@@ -12,7 +12,7 @@ import Foundation
             var calls = 0
             func read(_ local: String, _ query: Object) throws -> Object {
                 calls += 1
-                precondition(local == "inbox_" + op)
+                precondition(local == (op == "await_reply" ? op : "inbox_" + op))
                 var expected = args
                 if op == "recent" || op == "conversations" {
                     let scoped = args["contact"] != nil || args["chat_id"] != nil || args["sms_address"] != nil
@@ -230,6 +230,53 @@ import Foundation
             try check("conversations", sms, [thread(5, smsPreview.merging(update) { _, v in v })], accepted: false)
         }
         print("PASS service-specific reads, SMS addresses, previews and outgoing-only status")
+
+        for (reason, placeholder) in [
+            ("sensitive_redaction", "[sensitive message hidden]"),
+            ("unsupported_content", "[no displayable text]"),
+            ("parse_error", "[no displayable text]"),
+        ] {
+            let fields: Object = ["text": placeholder, "text_status": reason]
+            let hidden = incoming.merging(fields) { _, value in value }
+            try check("recent", [:], [hidden], accepted: true)
+            try check("conversations", [:], [thread(5, hidden)], accepted: true)
+            try check("recent", address, [receivedSMS.merging(fields) { _, value in value }], accepted: true)
+            for other in ["[sensitive message hidden]", "[no displayable text]", "Plaintext"] where other != placeholder {
+                try check("recent", [:], [hidden.merging(["text": other]) { _, v in v }], accepted: false)
+            }
+        }
+        for bad: Any in [true, 0, NSNull(), "redacted", "private error"] {
+            let invalid = incoming.merging(["text": "[no displayable text]", "text_status": bad]) { _, v in v }
+            try check("recent", [:], [invalid], accepted: false)
+        }
+
+        let watch: Object = ["after_id": 10, "service": "sms", "wait_ms": 0]
+        let anchor: Object = ["anchor_id": 10]
+        let burst = (11...30).map { id in receivedSMS.merging(["id": id]) { _, value in value } }
+        try check("await_reply", watch, [], anchor, accepted: true)
+        try check("await_reply", watch, burst, anchor, accepted: true)
+        try check("await_reply", watch, burst, ["anchor_id": 10, "truncated": true], accepted: true)
+        try check("await_reply", watch, [], ["anchor_id": 10, "truncated": true], accepted: false)
+        try check("await_reply", watch, burst, ["anchor_id": 9], accepted: false)
+        try check("await_reply", watch, burst + [receivedSMS.merging(["id": 31]) { _, v in v }], anchor, accepted: false)
+        try check("await_reply", watch, [burst[0], burst[0]], anchor, accepted: false)
+        try check("await_reply", watch.merging(["chat_id": 6]) { _, v in v }, burst, anchor, accepted: false)
+        let later = burst[0].merging(["sent_at": "2026-01-10T02:03:05-08:00"]) { _, v in v }
+        try check("await_reply", watch, [burst[1], later], anchor, accepted: true)
+        try check("await_reply", watch, [later, burst[1]], anchor, accepted: false)
+        for patch: Object in [
+            ["id": 10], ["id": 9], ["from_me": true], ["chat_id": 6], ["service": "imessage"],
+            ["text_status": "parse_error"], ["sender": "unmasked"],
+        ] {
+            let bad = burst[1].merging(patch) { _, v in v }
+            try check("await_reply", watch, [burst[0], bad], anchor, accepted: false)
+        }
+        var missingChat = burst[1]
+        missingChat.removeValue(forKey: "chat_id")
+        try check("await_reply", watch, [burst[0], missingChat], anchor, accepted: false)
+        let unreadable = burst[0].merging(["text_status": "parse_error", "text": "[no displayable text]"]) { _, v in v }
+        try check("await_reply", watch, [unreadable, burst[1]], anchor, accepted: true)
+        print("PASS reply page scope, ordering, size and text status placeholders")
     }
 
     static func main() throws {
