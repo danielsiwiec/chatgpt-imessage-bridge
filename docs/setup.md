@@ -120,7 +120,7 @@ In a fresh chat, ask ChatGPT to [prepare an SMS](tools.md#reviewing-an-sms) and 
 ## Troubleshooting
 
 - **No tools** — Verify both runtime secrets, `DB`, the migration, private access and the `mcp` capability. Republish after configuration changes.
-- **Missing reply notifications** — Check the [registration outcome](tools.md#if-notification-setup-fails). The relay accepts callbacks only on the exact HTTPS origins `chatgpt.com` and `api.openai.com`. Never paste a callback URL or signing secret into a chat or issue.
+- **Missing reply notifications** — Check the [registration outcome](tools.md#if-notification-setup-fails). The relay accepts the [ChatGPT connector callback host](https://github.com/modelcontextprotocol/ext-events/issues/8) `connectors.api.openai.com` and the existing hosts `chatgpt.com` and `api.openai.com`. Each host must match exactly over HTTPS on port 443. Never paste a callback URL or signing secret into a chat or issue.
 - **Messages unavailable** — Check `./scripts/bridge status`, the active desktop account, network, clock and exact Site origin. Only one request can be active at a time. Repeat a read after the previous request ends.
 - **Names missing** — Check the contact in the Mac’s Contacts app and grant full Contacts access. Ambiguous or incomplete matches can remain masked.
 - **Sending blocked** — Check both opt-ins, Messages, Automation and the conversation’s participants. A changed route requires a new draft and review. After a timeout or uncertain outcome, inspect Messages before taking further action.

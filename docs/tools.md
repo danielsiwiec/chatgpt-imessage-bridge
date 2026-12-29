@@ -57,7 +57,8 @@ Check saved tasks before trying again. A watch can receive a message even when C
 | Last registration | What it tells you |
 | --- | --- |
 | `not_observed` | The relay has no record of an authenticated registration attempt for this watch. Check the client’s event support and the relay’s access logs. |
-| `invalid_url`, `invalid_secret`, `invalid_parameters`, `invalid_lifetime`, `unsupported_cursor` | The relay rejected the callback destination, signing key or subscription parameters. Keep secrets and callback URLs private. |
+| `untrusted_host` | The callback host is outside the relay’s allowlist. Check the installed relay version. Never share a callback URL or secret in a support request. |
+| `invalid_url`, `invalid_secret`, `invalid_parameters`, `invalid_lifetime`, `unsupported_cursor` | The relay rejected the URL format, signing key or subscription parameters. |
 | `callback_4xx`, `callback_5xx`, `callback_redirect`, `callback_unreachable`, `timeout`, `challenge_failed` | Callback verification failed. The relay never follows redirects. |
 | `inactive_watch`, `capacity_reached`, `relay_error` | Check the watch lifetime, subscription count or relay health. |
 | `verified` | The relay verified the callback and stored a subscription. Check ChatGPT’s task list separately to confirm the task exists. |

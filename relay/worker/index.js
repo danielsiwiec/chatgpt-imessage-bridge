@@ -1307,16 +1307,24 @@ const replyEventSchema = {
   delivery: ['webhook'], inputSchema: replyFilter, payloadSchema: replyFilter,
 }
 
-// Cloudflare global fetch blocks non-public destination addresses at connect
-// time. Use only these literal HTTPS origins, without redirects or a proxy.
-function callbackURL(value) {
-  if (typeof value !== 'string' || value.length > 4096 || /[\s\\#]/u.test(value)
-      || !/^https:\/\/(?:chatgpt\.com|api\.openai\.com)\//.test(value)) return false
+// ChatGPT supplies a dedicated connector callback host. Pin exact hosts at
+// registration and dispatch. The Worker's public fetch never follows redirects.
+const callbackHosts = new Set(['connectors.api.openai.com', 'chatgpt.com', 'api.openai.com'])
+function callbackAddress(value) {
+  if (typeof value !== 'string' || value.length > 8192 || /[\s\\#\x00-\x1f\x7f]/u.test(value))
+    return { error: 'invalid_url' }
+  // Only permit case folding and an explicit default TLS port in the origin.
+  // Reject credentials, encoded hosts and any rewriting of the signed path.
+  const origin = /^https:\/\/([a-z0-9.-]+)(?::443)?(?=\/)/i.exec(value)
+  if (!origin) return { error: 'invalid_url' }
+  const host = origin[1].toLowerCase()
+  if (!callbackHosts.has(host)) return { error: 'untrusted_host' }
   try {
-    const u = new URL(value)
-    return !u.username && !u.password && !u.port && u.href === value
-      && ['https://chatgpt.com', 'https://api.openai.com'].includes(u.origin)
-  } catch { return false }
+    const url = 'https://' + host + value.slice(origin[0].length)
+    const parsed = new URL(url)
+    if (parsed.hostname === host && parsed.href === url) return { url }
+  } catch {}
+  return { error: 'invalid_url' }
 }
 // Accept either base64 alphabet with optional padding. Require a single
 // alphabet and round-trip the decoded bytes, including the unused bits.
@@ -1339,7 +1347,7 @@ async function callbackIdentity(...values) {
   return b64(hash).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
 }
 async function postCallback(sub, event, now) {
-  if (!callbackURL(sub.url)) throw Error()
+  if (!sub.url || callbackAddress(sub.url).url !== sub.url) throw Error()
   const bodyText = JSON.stringify(event)
   const id = event.eventId ?? 'msg_verification_' + crypto.randomUUID()
   const timestamp = String(Math.floor(now() / 1000))
@@ -1386,14 +1394,14 @@ async function postCallback(sub, event, now) {
 async function openSubscription(c, row) {
   const sub = await open(c.key, 'subscription', row.packet)
   if (!bound(c, sub) || sub.id !== row.id || sub.endpoint !== row.endpoint
-      || sub.expires !== row.expires || !uuid(sub.watch_id) || !callbackURL(sub.url)) throw Error()
+      || sub.expires !== row.expires || !uuid(sub.watch_id) || !sub.url || callbackAddress(sub.url).url !== sub.url) throw Error()
   return sub
 }
 
 // Record only the most recent registration outcome on the expiring watch.
 // No callback path, secret, identifiers, raw errors or messages in logs.
 const registrationOutcomes = new Set([
-  'invalid_parameters', 'invalid_url', 'invalid_secret', 'invalid_lifetime', 'unsupported_cursor',
+  'invalid_parameters', 'invalid_url', 'untrusted_host', 'invalid_secret', 'invalid_lifetime', 'unsupported_cursor',
   'inactive_watch', 'callback_5xx', 'callback_4xx', 'callback_redirect', 'callback_unreachable',
   'timeout', 'challenge_failed', 'capacity_reached', 'verified', 'unsubscribed', 'relay_error',
 ])
@@ -1421,9 +1429,11 @@ async function eventRPC(m, env, now) {
   const p = m.params, d = p?.delivery
   if (!record(p) || p.name !== replyEvent || !record(p.arguments) || Object.keys(p.arguments).length !== 1
       || !uuid(p.arguments.watch_id) || !record(d) || d.mode !== 'webhook') return bad()
-  if (!callbackURL(d.url)) return reject('invalid_url')
+  const address = callbackAddress(d.url)
+  if (address.error) return reject('invalid_url', address.error)
+  const { url } = address
   const c = await config(env), db = env.DB, watch_id = p.arguments.watch_id
-  const endpoint = await callbackIdentity(c.bind.owner, c.bind.device, d.url)
+  const endpoint = await callbackIdentity(c.bind.owner, c.bind.device, url)
   const id = 'sub_' + await callbackIdentity(endpoint, replyEvent, watch_id)
   if (m.method === 'events/unsubscribe') {
     const deleted = await db.prepare('DELETE FROM reply_subscriptions WHERE id=?').bind(id).run()
@@ -1441,8 +1451,8 @@ async function eventRPC(m, env, now) {
   const row = await db.prepare('SELECT * FROM reply_subscriptions WHERE endpoint=? ORDER BY id=? DESC LIMIT 1')
     .bind(endpoint, id).first()
   const old = row ? await openSubscription(c, row) : null
-  const sub = { ...c.bind, id, endpoint, watch_id, url: d.url, secret, expires: watch.expires_at }
-  if (old && old.url === d.url && old.verified > now() - 300000) {
+  const sub = { ...c.bind, id, endpoint, watch_id, url, secret, expires: watch.expires_at }
+  if (old && old.url === url && old.verified > now() - 300000) {
     sub.verified = old.verified
   } else {
     const status = await postCallback(sub, { type: 'verification', challenge: crypto.randomUUID() }, now)
@@ -1692,7 +1702,7 @@ function metadata(m, available) {
       return ok({
         protocolVersion: '2025-06-18',
         capabilities: { tools: {}, events: {} },
-        serverInfo: { name: 'imessage', version: '3.1.1' },
+        serverInfo: { name: 'imessage', version: '3.1.2' },
       })
     case 'notifications/initialized':
       return empty(202)

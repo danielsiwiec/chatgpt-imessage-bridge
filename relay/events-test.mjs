@@ -30,7 +30,7 @@ const watch = {
   status: 'pending', watch_id, expires_at: t + 600000,
   messages: [{ sent_at: new Date(t).toISOString(), text: 'private reply' }],
 }
-const callback = 'https://chatgpt.com/mcp-events/test_' + randomUUID()
+const callback = 'https://connectors.api.openai.com/webhook/mcp-events/' + randomUUID()
 const secret = () => 'whsec_' + randomBytes(32).toString('base64')
 const delivery = { mode: 'webhook', url: callback, secret: secret() }
 const params = { name: 'reply.received', arguments: { watch_id }, delivery, cursor: null }
@@ -87,6 +87,11 @@ for (const url of [
   'http://chatgpt.com/x', 'https://chatgpt.com.evil.invalid/x', 'https://chatgpt.com@127.0.0.1/',
   'https://api.openai.com:9999/x', 'https://sub.chatgpt.com/', 'https://chatgpt.com/path#fragment',
   'https://127.0.0.1/', 'https://[::1]/', 'https://chatgpt.com\\@private/path', 'https://user@chatgpt.com/',
+  'https://connectors.api.openai.com.evil.invalid/', 'https://evilconnectors.api.openai.com/',
+  'https://sub.connectors.api.openai.com/', 'https://connectors.api.openai.com./',
+  'https://connectors.api.openai.com:8443/', 'https://connectors.api.openai.com@other.invalid/',
+  'https://%63onnectors.api.openai.com/', 'https://connectors.api.openai.com/../rewrite',
+  'https://connectors.api.openai.com/\tcontrol', 'https://connectors.api.openai.com/#fragment',
 ]) {
   assert.equal((await subscribe({ delivery: { ...delivery, url } })).error.code, -32015)
 }
@@ -243,6 +248,8 @@ console.log('PASS scoped reply events, signed challenge, rotation, encrypted sta
     await diagnostic('invalid_secret')
   }
   assert.equal((await register({ url: 'https://chatgpt.com.evil.invalid/x' })).error.code, -32015)
+  await diagnostic('untrusted_host')
+  assert.equal((await register({ url: 'https://connectors.api.openai.com:1234/x' })).error.code, -32015)
   await diagnostic('invalid_url')
   assert.equal(sent.length, before)
   for (const [response, outcome] of [
@@ -256,6 +263,23 @@ console.log('PASS scoped reply events, signed challenge, rotation, encrypted sta
   }
 
   mode = 200
+  // Existing receivers still work. Only the dedicated connector origin is new.
+  for (const host of ['chatgpt.com', 'api.openai.com']) {
+    const url = 'https://' + host + '/mcp-events/' + randomUUID()
+    assert.ok((await register({ url })).result.id)
+    assert.equal(sent.at(-1).url, url)
+    await mcp('events/unsubscribe', { ...event, delivery: { mode: 'webhook', url } })
+    assert.equal(rows().length, 0)
+  }
+  const explicitTLS = callback.replace('connectors.api.openai.com', 'CONNECTORS.api.openai.com:443')
+  const canonical = await register({ url: explicitTLS })
+  verify(sent.at(-1), canonical.result.id, delivery.secret)
+  const verifiedCount = sent.length
+  assert.equal((await register()).result.id, canonical.result.id)
+  assert.equal(sent.length, verifiedCount)
+  assert.equal(rows().length, 1)
+  await unregister()
+  assert.equal(rows().length, 0)
   const urlSafe = (s) => s.replaceAll('+', '-').replaceAll('/', '_')
   const unpadded = (s) => s.replace(/=+$/, '')
   for (const raw of [sample(24), sample(32), unpadded(full), urlSafe(full), urlSafe(unpadded(sample(32)))]) {

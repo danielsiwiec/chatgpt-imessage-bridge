@@ -480,7 +480,7 @@ for (const t of catalog.tools) {
 }
 assert.deepEqual((await rpc('initialize', {}, '', sending)).serverInfo, {
   name: 'imessage',
-  version: '3.1.1',
+  version: '3.1.2',
 })
 assert.deepEqual((await rpc('server/discover', {}, '', sending)).capabilities, { tools: {}, events: {} })
 assert.deepEqual(await rpc('ping', {}, '', sending), {})
