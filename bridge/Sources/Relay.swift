@@ -178,6 +178,7 @@ struct Enrollment {
             if op == "sms_draft" {
                 guard args.count == 2 else { return false }
                 if let name = args["contact"] { return DraftBook.smsPolicy == .general && contactName(name) }
+                if let chat = args["chat_id"] { return DraftBook.smsPolicy == .general && positiveID(chat) != nil }
             } else {
                 guard args.count == 3, let id = args["draft_id"] as? String,
                     UUID(uuidString: id)?.uuidString.lowercased() == id

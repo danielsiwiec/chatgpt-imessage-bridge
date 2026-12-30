@@ -182,6 +182,13 @@ private func lookupSMSRoute(_ selector: Object) throws -> DraftBook.Route {
     guard sendingEnabled, ownerActive(), MessagesAdapter.readyForDraft() else {
         throw DraftBook.Failure.unavailable
     }
+    if let chat = selector["chat_id"] as? NSNumber {
+        guard DraftBook.smsPolicy == .general else { throw DraftBook.Failure.invalid }
+        let value = try readLocal("send_route", ["sms_chat_id": chat])
+        return try DraftBook.Route.smsSnapshot(value, for: chat.int64Value) { address in
+            try DispatchQueue.main.sync { try MessagesAdapter.smsAccount(address: address) }
+        }
+    }
     let sms: DraftBook.Route.SMS
     if let name = selector["contact"] as? String {
         guard DraftBook.smsPolicy == .general else { throw DraftBook.Failure.invalid }

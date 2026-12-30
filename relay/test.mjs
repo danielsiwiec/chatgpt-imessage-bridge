@@ -500,7 +500,7 @@ for (const t of catalog.tools) {
 }
 assert.deepEqual((await rpc('initialize', {}, '', sending)).serverInfo, {
   name: 'imessage',
-  version: '4.0.2',
+  version: '4.0.3',
 })
 assert.deepEqual((await rpc('server/discover', {}, '', sending)).capabilities, { tools: {}, events: {} })
 assert.deepEqual(await rpc('ping', {}, '', sending), {})
@@ -1097,7 +1097,7 @@ for (const t of generalCatalog.tools.filter(withSMS)) {
   const { properties, required, additionalProperties } = t.inputSchema
   assert.equal(additionalProperties, false)
   assert.deepEqual(Object.keys(properties).sort(), [
-    submits ? 'draft_id' : 'contact',
+    ...(submits ? ['draft_id'] : ['chat_id','contact']),
     'recipient',
     'short_code',
     'text',
@@ -1160,7 +1160,8 @@ for (const [op, fields] of [
     { contact: proposal.contact, short_code: code },
     { recipient: exampleRecipient, contact: proposal.contact },
     { recipients: [exampleRecipient] },
-    { chat_id: 7 },
+    { chat_id: op === 'submit_sms' ? 7 : 0 },
+    { chat_id: 7, recipient: exampleRecipient },
     { recipient: exampleRecipient, approved: true },
     { recipient: exampleRecipient, confirmation_name: proposal.contact },
     ...invalidNumbers.map((recipient) => ({ recipient })),
@@ -1190,6 +1191,16 @@ for (const destination of [
   assert.deepEqual(success(await generalDraft(args, data)), { source: 'SMS', data })
   assert.deepEqual(await submitReceipt(sendArgs, { data: { status: 'submitted' } }, generalSMS),
     { status: 'unverified', check_with: 'check_sms_send' })
+}
+for (const target of [{recipient:exampleRecipient},{short_code:'00123'}]) {
+  const args = {chat_id:7,text:exampleText}
+  const data = {...target,draft_id:randomUUID(),text:exampleText,expires_at:time+180000}
+  assert.deepEqual(success(await generalDraft(args,data)).data,data)
+  error(await callInbox('sms_draft',args,owner,smsSettings),'invalid_or_disabled_operation')
+  for (const invalid of [{short_code:'123'}, {recipient:'…0123'}, {recipient:exampleRecipient,short_code:code},
+    {confirmation_name:'Fixture'}, {chat_id:7}])
+    error(await generalDraft(args,{draft_id:data.draft_id,text:data.text,expires_at:data.expires_at,...invalid}),
+      'messages_unavailable')
 }
 for (const contact of ['  Zoë ', '李明', 'Jo-Anne D’Angelo']) {
   const confirmation_name = contact.trim() + ' Kim'

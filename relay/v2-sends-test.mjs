@@ -99,6 +99,35 @@ assert.deepEqual(plain(Object.keys(tools[1].inputSchema.properties)),['draft_id'
 assert.deepEqual(plain(tools[0]._meta['openai/fileParams']),['file'])
 assert.equal(api.apiSendTools({...env,BRIDGE_ALLOW_SEND:'0'}).length,0)
 
+// Accept native and string chat IDs for both SMS text and MMS. A draft
+// contains only the exact device-verified destination on its send path.
+if (!wa) {
+  const transport='sms', short_code='00123'
+  for (const attachment of [false,true]) {
+    const draft_id=randomUUID()
+    const payload=attachment?{file_name:filename,data_base64:'QQ=='}:{text}
+    const fields=attachment?{service:transport,recipients:[short_code],file_name:filename,size:1,sha256}
+      : {text,short_code}
+    const args={transport,chat_id:attachment?String(chat_id):chat_id,...payload}
+    const run=async (name,target)=>{
+      assert.equal(name,attachment?'prepare_attachment':'prepare_sms')
+      assert.deepEqual(plain(target),{chat_id,...payload,...(attachment&&{service:transport})})
+      return {data:{...fields,draft_id,expires_at:now()+180000}}
+    }
+    const options={transport,env,run,now}
+    const preview=await api.apiSend('prepare_message',args,options)
+    assert.equal(preview.data.chat_id,String(chat_id))
+    assert.equal(attachment?preview.data.recipients[0]:preview.data.short_code,short_code)
+    const row=rows().find(r=>!r.ticket)
+    const sealed=await api.open(c.key,'immutable-draft',row.packet)
+    assert.deepEqual(plain(sealed.fields),{draft_id,...fields})
+    assert.equal((await api.apiSend('prepare_message',{...args,recipient},options)).error,'invalid_arguments')
+    const restricted={...env,BRIDGE_ALLOW_SMS:undefined,BRIDGE_SMS_SHORT_CODE:short_code}
+    assert.equal((await api.apiSend('prepare_message',args,{...options,env:restricted})).error,'invalid_arguments')
+    const fail=await api.apiSend('prepare_message',args,{...options,run:async()=>({error:'sms_route_unavailable'})})
+    assert.match(fail.next_action,/direct chat/)
+  }
+}
 const first = await prepare()
 await prepare()
 assert.equal((await send(first)).error,'draft_unavailable')
@@ -153,17 +182,21 @@ for (const [medium,file] of (wa ? [['whatsapp',false],['whatsapp',true]]
   assert.equal(slot(),undefined)
 }
 
-// Only a verification job may follow an uncertain SMS. An independently
+// Only a verification job may follow an unverified SMS. An independently
 // restarted Worker still returns the same correlation and a later exact ID.
 if (!wa) {
   await prepare('sms',false)
   assert.equal((await send()).data.status,'queued')
   const job = await api.open(c.key,'job',slot().packet)
   sql.exec("UPDATE "+mailbox+" SET state='claimed',packet=''")
+  sql.prepare('UPDATE message_drafts SET claimed=? WHERE ticket=?').run(t,job.ticket)
   const delayed = {owner,device,ticket:job.ticket,deadline:job.deadline,data:{status:'unverified'}}
   assert.equal(await api.finishSMS(env,c,delayed,now),true)
-  assert.equal((await check()).data.status,'uncertain')
-  assert.equal((await send()).data.status,'uncertain')
+  const pending=(await check()).data
+  assert.equal(pending.status,'queued')
+  assert.equal(pending.pending_until,t+60000)
+  assert.equal(pending.confirmed_at,null)
+  assert.equal((await send()).data.status,'queued')
   assert.equal(slot(),undefined)
   t+=750
   api=runtime()
@@ -175,6 +208,7 @@ if (!wa) {
   const verify = await api.open(c.key,'job',assignment.packet)
   assert.equal(verify.op,'check_sms_send')
   assert.deepEqual(plain(verify.args),{correlation_id:draft})
+  assert.equal((await check()).data.status,'queued')
   const result = {owner,device,ticket:verify.ticket,deadline:verify.deadline,data:{status:'sent',message_id:99}}
   assert.equal(await api.finishSMS(env,c,result,now),true)
   const final = await check()
@@ -182,6 +216,7 @@ if (!wa) {
   assert.equal(final.data.message_id,'99')
   assert.equal(final.data.correlation_id,draft)
   assert.equal(final.data.confirmed_at,t)
+  assert.equal(final.data.pending_until,undefined)
 }
 const expired = await prepare()
 t+=180001

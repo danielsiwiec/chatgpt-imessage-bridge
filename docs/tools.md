@@ -113,12 +113,13 @@ Check `subscription.status` for collection (`active`, `completed`, `expired` or 
 
 Use one consumer per conversation. Select it with `subscription_id` or with the original `chat_id` and `transport`.
 
-1. On `reply.received`, call `get_pending` first. Copy the event’s `data.subscription_id` and, when available, pass the event’s `cursor` as `event_cursor`. This suppresses duplicate notifications. Omit `event_cursor` for ordinary checks and subsequent pages.
-2. A normal fetch returns `pending`, `chat_id`, `subscription_id` and `messages`. A pending page adds `cursor`, `more_pending`, `replayed` and `timing`. `replayed: true` means this page was fetched before. Handle the messages in local arrival order. Deduplicate by `message_id` within this conversation, especially on replay.
-3. For an authorized response, pass the **fetched page’s** `cursor` as `reply_cursor` on `prepare_message` while the page is unacknowledged. This links timing only. It grants no permission and leaves the page pending.
-4. After handling the entire page, call `acknowledge` with the same selector and the exact `cursor` returned by `get_pending`. Never acknowledge directly from an event or history page. The result includes `status: "acknowledged"`, `cursor`, `repeated`, `timing` and `more_pending`. `repeated: true` confirms a prior acknowledgment of this cursor. Use the latest `more_pending` value because replies can arrive during processing. If true, fetch the next page immediately. Drain all pages before maintenance.
+1. On `reply.received`, call `get_pending` first with `data.subscription_id` as `subscription_id` and `data.cursor` as `event_cursor`. The event carries the batch cursor at both `data.cursor` and `cursor`. Its `data.message_id` identifies the first message in the batch. Always read the entire batch.
+2. If another notification arrives first, `earlier_cursor` identifies the oldest outstanding batch. Claim it with `event_cursor`. An empty result with `already_claimed: true` means another reader claimed that page. Let it finish. With `already_handled: true` the page was already acknowledged.
+3. A normal fetch returns `pending`, `chat_id`, `subscription_id` and `messages`. A pending page adds `cursor`, `more_pending`, `replayed` and `timing`. Handle the messages in local arrival order. Deduplicate by `message_id` within the conversation.
+4. For an authorized response, pass the **fetched page’s** `cursor` as `reply_cursor` on `prepare_message` while the page is unacknowledged. This links timing only. It grants no permission and leaves the page pending.
+5. After handling the entire page, call `acknowledge` with the same selector and its fetched `cursor`. Never acknowledge directly from an event or history page. The result includes `status: "acknowledged"`, `cursor`, `repeated`, `timing` and `more_pending`. A repeated acknowledgment is safe. When `more_pending` is true, immediately pass `next_event_cursor` as `event_cursor` to `get_pending`. Drain all pages before maintenance.
 
-A duplicate event can return an empty `messages` array with `already_handled: true` for a stale event or `already_claimed: true` when another fetch claimed the page. For a stale event, check for newer pages without `event_cursor`. Let an active consumer finish a claimed page. If it was interrupted, fetch without `event_cursor` and check prior actions and send receipts before acting on replayed messages.
+**Interrupted work.** A bounded wait and an event fetch compete for one claim. A plain `get_pending` without `event_cursor` or `wait_seconds` can recover a previously claimed page. If `replayed` is true, check previous actions and send receipts before responding again.
 
 Monitor up to eight conversations simultaneously. The queue holds up to 64 encrypted batches per chat, each with up to 20 incoming messages. New arrivals can queue while the first page is being handled. Successful webhook delivery leaves the page intact. Each acknowledgement clears its content and can be repeated safely while the cursor record remains available, up to 24 hours. At capacity, collection pauses at the last saved position. Recovery depends on the device retaining those messages.
 
@@ -130,7 +131,9 @@ For `subscription_mode_conflict`, keep the current mode or drain the queue and `
 
 ### Live support and timing
 
-`live_support: true` prioritizes the chat for 30 minutes, targeting detection within three seconds. Check `subscription.live_support`, `target_detection_ms` and `fallback_seconds` for the current settings. Repeat it on the same subscription to extend priority or set it to false to return to normal monitoring. For a delayed notification, a **running** client can call `get_pending` once with `wait_seconds: 20`. The bounded wait accepts 15–30 seconds and returns early when a batch is ready. It cannot wake a sleeping task. ChatGPT controls task scheduling.
+`live_support: true` prioritizes the chat for 30 minutes, targeting detection within three seconds. Check `subscription.live_support`, `target_detection_ms` and `fallback_seconds` for the current settings. Repeat it on the same subscription to extend priority or set it to false to return to normal monitoring. Once the connector accepts a live notification, the relay can notify it about the next batch even if the first task has yet to run. A pending retry retains its event ID and position in the notification queue. Processing and acknowledgment still follow arrival order.
+
+While actively waiting for a reply, a **running** client can call `get_pending` with `wait_seconds: 20` to catch arrivals even when notifications are delayed. The bounded wait accepts 15–30 seconds and returns early when a batch is ready. It cannot wake a sleeping task. ChatGPT controls task scheduling.
 
 Use `get_pending` with `status_only: true` for diagnostics without fetching content or acknowledging replies. Inspect `data.timing` for the current batch, `data.last_acknowledged` for the previous one and `data.latency.stages` for sample count `n`, `p50_ms` and `p95_ms` over the latest 200 batches from the last 24 hours. Stages with no valid observations have null percentiles.
 
@@ -161,7 +164,9 @@ For `imessage` use `contact`, `recipient` (an international number or email) or 
 
 ### Reviewing an SMS
 
-After [enabling SMS](setup.md#optional-sms), specify `transport: "sms"`. Use exactly one saved `contact` with one verified phone number, a full international `recipient` with leading plus and country code, or an exact four- to six-digit `short_code` string. Preserve leading zeros. Restricted installations permit only the configured five-digit code. No group SMS or automatic service switching is available.
+After [enabling SMS](setup.md#optional-sms), specify `transport: "sms"`. Use exactly one direct `chat_id`, a saved `contact` with one verified phone number, a full international `recipient` with leading plus and country code, or an exact four- to six-digit `short_code` string. Preserve leading zeros. Restricted installations permit only the configured five-digit code. No group SMS or automatic service switching is available.
+
+For an existing SMS conversation, use its `chat_id` for a text or MMS draft. The updated Mac reader checks the chat, its sole participant and SMS history before review, then checks the route again at send time. If the route cannot be verified, ask for the exact international number or short code. Never reconstruct a destination from a masked hint.
 
 ### Authorization and immutable drafts
 
@@ -202,12 +207,14 @@ Carrier attachments require [MMS support and forwarding](https://support.apple.c
 
 Both calls return `data.status`, `transport`, `correlation_id` and `expires_at`. The Unix millisecond timestamps `queued_at`, `submitted_at`, `confirmed_at` and `last_checked_at` can be null until known. Look for `message_id`, `chat_id`, `attachment_id` and `reason` when available. A linked status check can also return batch `timing`.
 
+When the device has claimed a send and can still confirm it, the relay allows 60 seconds from admission for confirmation. A status check never extends the deadline. A definitive failure appears immediately. If the outcome becomes `uncertain`, a late confirmation can still update the same receipt before expiry.
+
 If the response is lost or reports `busy`, `device_timeout`, `draft_unavailable` or `send_uncertain`, check `get_send_status` using the original draft ID before taking further action. For `receipt_unavailable`, verify in the original messaging app. Never automatically retry an uncertain send.
 
 | Status | Meaning |
 | --- | --- |
 | `draft` | The draft has not been admitted. Review before sending. |
-| `queued` | The relay admitted one attempt. |
+| `queued` | One attempt is admitted. If the device is still confirming it, `pending_until` gives the deadline in Unix milliseconds. |
 | `submitted` | The messaging client accepted the submission. |
 | `sent` | Sending was verified. Delivery remains unknown. |
 | `delivered` | The transport explicitly reported delivery. This does not prove the message was read. |

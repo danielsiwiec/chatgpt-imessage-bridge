@@ -113,9 +113,11 @@ Choose one mode. Follow the reply installation steps above, using the flags belo
 
 | Destinations | Mac install flags | Additional Site setting |
 | --- | --- | --- |
-| Saved contact, full international number or four- to six-digit short code | `--allow-send --allow-sms` | `BRIDGE_ALLOW_SMS` set to `1` |
+| Direct SMS chat, saved contact, full international number or four- to six-digit short code | `--allow-send --allow-sms` | `BRIDGE_ALLOW_SMS` set to `1` |
 | One five-digit short code only | `--allow-send --sms-short-code CODE` | `BRIDGE_SMS_SHORT_CODE` set to the same five ASCII digits as a string, including any leading zeros |
 | Send iMessages only | `--allow-send` | Both SMS settings unset |
+
+For SMS by `chat_id`, update both the relay and Mac reader. Only direct chats with verifiable SMS history qualify.
 
 To upgrade from one code to general SMS, update both the app and relay source, reinstall with `--allow-send --allow-sms` and replace `BRIDGE_SMS_SHORT_CODE` with `BRIDGE_ALLOW_SMS=1`. If the host retains a removed binding, set `BRIDGE_SMS_SHORT_CODE` to the literal string `off` to clear the old restriction. This setting alone never enables SMS. Combining active modes disables SMS. Each side checks the destination independently. Never edit the signed bundle in place.
 

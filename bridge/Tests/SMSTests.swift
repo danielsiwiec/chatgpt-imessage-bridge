@@ -1,5 +1,6 @@
 // No Messages adapter, Contacts, network or user database. The fixture uses an isolated bundle.
 import Foundation
+import CryptoKit
 
 @main private struct SMSTests {
     static func main() throws {
@@ -12,7 +13,9 @@ import Foundation
         precondition(!Enrollment.validInbox("check_sms_send", ["correlation_id": "invalid"]))
         precondition(!Enrollment.validInbox("check_sms_send", probe.merging(["text": body]) { a, _ in a }))
         precondition(!Enrollment.validInbox("check_sms_send", ["draft_id": probe["correlation_id"]!]))
+        precondition(Enrollment.validInbox("sms_draft", ["chat_id": 9, "text": body]) == (mode == "general"))
         if mode == "general" {
+            chatDraft()
             general()
             return
         }
@@ -352,6 +355,66 @@ import Foundation
         precondition(probe(agent(device), second)["status"] as? String == "unknown")
         precondition(!FileManager.default.fileExists(atPath: path.path))
         print("PASS encrypted receipt restart, bounded range, no send replay, isolation and expiry")
+    }
+
+    private static func chatDraft() {
+        typealias Route = DraftBook.Route
+        var address = "00123"
+        var guid = "SMS;-;" + address
+        var attempts = 0
+        let book = DraftBook(clock: {100}, lookup: { _ in fatalError("Unexpected iMessage route") },
+            lookupSMS: { target in
+                precondition(target["chat_id"] as? Int == 9)
+                return try Route.smsSnapshot(["address": address, "thread_id": 9, "thread_guid": guid],
+                                             for: 9) { _ in "SMS:fixture" }
+            }, smsReceipt: { args in
+                if args.count == 1 {
+                    return ["since_ms": 100, "watermark": 0, "store": String(repeating: "0", count: 64)]
+                }
+                return ["status": "sent", "message_id": 1]
+            }, attempt: { target, text, _ in
+                precondition(target.sms?.address == address && target.guid.isEmpty && text == "fixture")
+                attempts += 1
+                return true
+            })
+        func draft() -> Object {
+            var d = book.execute("sms_draft", ["chat_id": 9, "text": "fixture"], deadline: 9000)
+            precondition(d.removeValue(forKey: "expires_at") != nil)
+            precondition(Set(d.keys) == ["draft_id", "text", address.hasPrefix("+") ? "recipient" : "short_code"])
+            precondition((d["recipient"] ?? d["short_code"]) as? String == address)
+            return d
+        }
+        let png = Data([137,80,78,71,13,10,26,10])
+        let file: Object = ["service": "sms", "chat_id": 9, "file_name": "test.png", "offset": 0,
+            "size": png.count, "upload_id": UUID().uuidString.lowercased(),
+            "data_base64": png.base64EncodedString(),
+            "sha256": SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined()]
+        var mms = book.execute("file_draft", file, deadline: 9000)
+        precondition(mms.removeValue(forKey: "expires_at") != nil && mms["recipients"] as? [String] == [address])
+        guid = "any;-;" + address
+        precondition(book.execute("submit_file", mms, deadline: 9000)["status"] as? String == "blocked")
+        guid = "SMS;-;" + address
+        let original = draft()
+        guid = "any;-;" + address
+        precondition(book.execute("submit_sms", original, deadline: 9000)["status"] as? String == "blocked")
+        let unified = draft()
+        address = "+12025550123"
+        guid = "any;-;" + address
+        precondition(book.execute("submit_sms", unified, deadline: 9000)["status"] as? String == "blocked")
+        precondition(attempts == 0)
+        let approved = draft()
+        precondition(book.execute("submit_sms", approved, deadline: 9000)["status"] as? String == "sent")
+        precondition(attempts == 1)
+        let bad: [Object] = [
+            ["address": address, "thread_id": 7, "thread_guid": guid],
+            ["address": address, "thread_id": 9, "thread_guid": "iMessage;-;" + address],
+            ["address": "…0123", "thread_id": 9, "thread_guid": "SMS;-;…0123"],
+            ["address": address, "thread_id": 9, "thread_guid": guid, "extra": true],
+        ]
+        for snapshot in bad {
+            precondition((try? Route.smsSnapshot(snapshot, for: 9) { _ in fatalError("Invalid snapshot") }) == nil)
+        }
+        print("PASS SMS chat snapshot, exact destination and route revalidation")
     }
 
     private static func general() {

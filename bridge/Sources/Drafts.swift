@@ -32,6 +32,24 @@ final class DraftBook {
         var savedName: String?
         var confirmationName: String? { sms?.contact?.name ?? savedName }
 
+        // The SMS chat ID and GUID are local evidence. Only the exact
+        // resolved address is eligible for review and live account lookup.
+        static func smsSnapshot(
+            _ value: Object, for chatID: Int64, account: (String) throws -> String
+        ) throws -> Route {
+            guard DraftBook.smsPolicy == .general,
+                Set(value.keys) == ["address", "thread_id", "thread_guid"],
+                let address = value["address"] as? String, DraftBook.allowedSMS(address),
+                let number = value["thread_id"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                !CFNumberIsFloatType(number), number == NSNumber(value: chatID),
+                (1...9_007_199_254_740_991).contains(chatID),
+                let guid = value["thread_guid"] as? String,
+                guid == "SMS;-;" + address || guid == "any;-;" + address
+            else { throw Failure.invalid }
+            return Route(participants: [address], guid: "", account: try account(address),
+                         source: Source(id: chatID, guid: guid), sms: SMS(address: address))
+        }
+
         static func snapshot(
             _ value: Object, for target: Object,
             account: ([String], String) throws -> String
@@ -297,10 +315,15 @@ final class DraftBook {
         if sms {
             let r = try lookupSMS(target)
             guard target.count == 1, let route = r.sms, Self.allowedSMS(route.address),
-                r.participants == [route.address], r.guid.isEmpty, r.source == nil,
+                r.participants == [route.address], r.guid.isEmpty, r.savedName == nil,
                 (1...254).contains(r.account.utf8.count), r.account.utf8.allSatisfy({ (33...126).contains($0) })
             else { throw Failure.invalid }
-            if target["contact"] is String {
+            if let source = r.source {
+                guard Self.smsPolicy == .general, route.contact == nil,
+                    target["chat_id"] as? NSNumber == NSNumber(value: source.id),
+                    source.guid == "SMS;-;" + route.address || source.guid == "any;-;" + route.address
+                else { throw Failure.invalid }
+            } else if target["contact"] is String {
                 guard route.field == "recipient", let card = route.contact,
                     !card.identifier.isEmpty, !card.name.isEmpty
                 else { throw Failure.invalid }

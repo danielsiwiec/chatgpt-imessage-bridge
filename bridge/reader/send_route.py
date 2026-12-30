@@ -9,29 +9,30 @@ import re
 import time
 
 if __package__:
-    from .inbox import _contact_query, _Store
+    from .inbox import _SMS_ADDRESS, _contact_query, _Store
     from . import inbox_names
     from .inbox_names import _handle
     from .database import _columns, _join_table, _read_only, _REQUIRED
 else:
-    from inbox import _contact_query, _Store
+    from inbox import _SMS_ADDRESS, _contact_query, _Store
     import inbox_names
     from inbox_names import _handle
     from database import _columns, _join_table, _read_only, _REQUIRED
 
 
 def _history(store, chat_id, peer):
-    # Service belongs to the event in a unified conversation. A sent iMessage
-    # counts (including a self-thread). Incoming events must match the peer.
+    # Service belongs to the event in a unified conversation. For SMS an
+    # outgoing event may omit its handle. Any supplied handle must match.
     # Never project text, attachments, attributedBody or a message GUID.
     if not store.linked or not _REQUIRED.union({"handle_id"}) <= store.cols:
         raise ValueError
+    mine = "m.is_from_me=1 AND coalesce(m.handle_id,0)=0" if store.sms else "m.is_from_me=1"
     return store.conn.execute(f"""
         SELECT 1 FROM main.chat_message_join j
         JOIN main.message m ON m.ROWID=j.message_id
         WHERE j.chat_id=? AND typeof(j.chat_id)='integer' AND typeof(j.message_id)='integer'
           AND {' AND '.join(store.conditions())}
-          AND (m.is_from_me=1 OR EXISTS (
+          AND (({mine}) OR EXISTS (
             SELECT 1 FROM main.handle h WHERE typeof(m.handle_id)='integer'
             AND m.handle_id>0 AND h.ROWID=m.handle_id AND h.id COLLATE BINARY=?))
           AND NOT EXISTS (SELECT 1 FROM main.chat_message_join other
@@ -41,10 +42,10 @@ def _history(store, chat_id, peer):
     """, (chat_id, peer)).fetchone() is not None
 
 
-def _snapshot(conn, chat_id, *, names=None):
+def _snapshot(conn, chat_id, *, names=None, sms=False):
     deadline = time.monotonic() + 1.5
     conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
-    store = _Store(conn)
+    store = _Store(conn, sms=sms)
     if names is not None:
         if not _REQUIRED <= store.cols or not store.members or "chat_identifier" not in store.chat:
             raise ValueError
@@ -66,25 +67,29 @@ def _snapshot(conn, chat_id, *, names=None):
         raise ValueError
 
     # Require independent agreement between the service, style, identifier,
-    # GUID and complete membership. A unified row needs independent iMessage
-    # history and must never be passed to Messages as a send destination.
+    # GUID and complete membership. SMS and unified rows also require
+    # service-specific message history. Resolve their address on the live account.
     inactive = {"is_deleted", "is_filtered", "is_blackholed", "is_archived",
                 "is_inactive", "is_left", "is_spam", "is_read_only"}
     active = "".join(f" AND {flag}=0" for flag in sorted(inactive & chat))
     row = conn.execute(f"""
         SELECT guid, chat_identifier, style FROM main.chat
-        WHERE ROWID=? AND (service_name COLLATE BINARY='iMessage'
+        WHERE ROWID=? AND (service_name COLLATE BINARY=?
                            OR (style=45 AND guid GLOB 'any;-;*'))
           AND typeof(style)='integer' AND style IN (43,45)
           AND typeof(guid)='text' AND length(CAST(guid AS BLOB)) BETWEEN 1 AND 265
           AND typeof(chat_identifier)='text'
           AND length(CAST(chat_identifier AS BLOB)) BETWEEN 1 AND 254 {active}
-    """, (chat_id,)).fetchone()
+    """, (chat_id, "SMS" if sms else "iMessage")).fetchone()
     if not row:
         raise ValueError
     guid, identifier, style = row
     unified = guid == "any;-;" + identifier
-    if style == 45:
+    if sms:
+        if (style != 45 or not _SMS_ADDRESS.fullmatch(identifier)
+                or (not unified and guid != "SMS;-;" + identifier)):
+            raise ValueError
+    elif style == 45:
         if not _handle(identifier) or (not unified and guid != "iMessage;-;" + identifier):
             raise ValueError
     elif names is not None or not re.fullmatch(r"chat[0-9]{1,128}", identifier) or guid != "iMessage;+;" + identifier:
@@ -100,17 +105,24 @@ def _snapshot(conn, chat_id, *, names=None):
     member_flags = inactive | {"is_removed"}
     live_member = "".join(f" AND h.{flag}=0" for flag in sorted(member_flags & handles))
     live_member += "".join(f" AND j.{flag}=0" for flag in sorted(member_flags & link_columns))
+    services = ("any", "SMS", "RCS", "iMessage") if unified else ("SMS" if sms else "iMessage",)
+    slots = ",".join("?" for _ in services)
     members = conn.execute(f"""
         SELECT CASE WHEN typeof(j.chat_id)='integer' AND typeof(j.handle_id)='integer'
-                     AND j.handle_id>0 AND (h.service COLLATE BINARY='iMessage' OR
-                         (?=1 AND h.service COLLATE BINARY IN ('any','SMS','RCS')))
+                     AND j.handle_id>0 AND h.service COLLATE BINARY IN ({slots})
                      AND typeof(h.id)='text' AND length(CAST(h.id AS BLOB)) BETWEEN 1 AND 254
                      {live_member}
                     THEN h.id END
         FROM main.chat_handle_join j LEFT JOIN main.handle h ON h.ROWID=j.handle_id
         WHERE j.chat_id=? LIMIT 21
-    """, (int(unified), chat_id))
+    """, (*services, chat_id))
     participants = [address for address, in members]
+    if sms:
+        # Keep the exact string, including a short code's leading zeros. Do
+        # not infer a number from a label, a group member or a masked hint.
+        if participants != [identifier] or not _history(store, chat_id, identifier):
+            raise ValueError
+        return {"address": identifier, "thread_id": chat_id, "thread_guid": guid}
     if (not 1 <= len(participants) <= 20 or not all(map(_handle, participants))
             or len({address.lower() for address in participants}) != len(participants)
             or (style == 45 and participants != [identifier])
@@ -167,9 +179,10 @@ def route(db: Path, args: dict, resources: Path) -> dict:
             return {"participants": [args["recipient"]], "guid": ""}
         if "contact" in args and _contact_query(args["contact"]):
             return _named_route(db, args["contact"], resources)
-        chat_id = args.get("chat_id")
+        sms = "sms_chat_id" in args
+        chat_id = args.get("sms_chat_id" if sms else "chat_id")
         if type(chat_id) is int and 1 <= chat_id < 2**53:
-            result = _read_only(db, lambda conn: _snapshot(conn, chat_id))
+            result = _read_only(db, lambda conn: _snapshot(conn, chat_id, sms=sms))
             if "error" in result:
                 return {"error": "unverified_route"}
             return result

@@ -95,6 +95,54 @@ class RouteTests(unittest.TestCase):
         """)
         return conn
 
+    def test_sms_needs_a_direct_destination_and_carrier_history(self):
+        conn = self.threads()
+        invalid = {"error": "unverified_route"}
+        route = lambda: self.resolve(sms_chat_id=1)
+        self.assertEqual(route(), invalid)
+        self.assertEqual(self.resolve(sms_chat_id=2), invalid)  # group
+        for bad in (True, 0, -1, 1.0, "1", 2**53):
+            self.assertEqual(self.resolve(sms_chat_id=bad), {"error": "invalid_arguments"})
+        self.assertEqual(self.resolve(sms_chat_id=1, chat_id=1), {"error": "invalid_arguments"})
+        conn.execute("UPDATE chat SET guid='any;-;+12025550123',service_name='any' WHERE ROWID=1")
+        self.assertEqual(route(), invalid)  # history only on iMessage
+        conn.execute("UPDATE message SET service='MMS' WHERE ROWID=1")
+        self.assertEqual(route(), {"address": "+12025550123", "thread_id": 1,
+                                   "thread_guid": "any;-;+12025550123"})
+        conn.execute("UPDATE message SET handle_id=2 WHERE ROWID=1")
+        self.assertEqual(route(), invalid)  # contradictory outgoing peer
+        conn.executescript("""
+            UPDATE message SET service='SMS',is_from_me=0,handle_id=1 WHERE ROWID=1;
+            UPDATE chat SET service_name='SMS',guid='SMS;-;00123',chat_identifier='00123' WHERE ROWID=1;
+            UPDATE handle SET id='00123',service='SMS' WHERE ROWID=1;
+        """)
+        before = self.db.read_bytes()
+        self.assertEqual(route(), {"address":"00123", "thread_id":1, "thread_guid":"SMS;-;00123"})
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertEqual(self.resolve(chat_id=1), invalid)
+        baseline = sqlite3.connect(":memory:")
+        self.addCleanup(baseline.close)
+        conn.backup(baseline)
+        for query in [
+            "UPDATE chat SET style=43 WHERE ROWID=1",
+            "UPDATE chat SET is_archived=1 WHERE ROWID=1",
+            "UPDATE chat SET guid='SMS;-;00000' WHERE ROWID=1",
+            "UPDATE chat SET service_name='iMessage' WHERE ROWID=1",
+            "UPDATE message SET handle_id=2 WHERE ROWID=1",
+            "UPDATE message SET service='RCS' WHERE ROWID=1",
+            "UPDATE handle SET id='00000' WHERE ROWID=1",
+            "INSERT INTO chat_handle_join VALUES(1,2)",
+            "DELETE FROM chat_handle_join WHERE chat_id=1",
+            "INSERT INTO chat_message_join VALUES(2,1)",
+            "INSERT INTO chat VALUES(3,'SMS;-;00123','00123',45,'SMS',0)",
+        ]:
+            with self.subTest(query=query):
+                baseline.backup(conn)
+                conn.execute(query)
+                self.assertEqual(route(), invalid)
+        self.names.assert_not_called()
+        self.reverse.assert_not_called()
+
     def test_name_prefers_existing_direct_even_for_sent_only_self_or_unified(self):
         conn=self.threads()
         # A group also matches both addresses. Only direct history is eligible.
