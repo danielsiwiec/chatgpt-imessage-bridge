@@ -23,7 +23,7 @@ npm test
 npm run build
 ```
 
-4. Publish the Worker from `dist/server/index.js` with the hosting manifest and all D1 migrations in `dist/drizzle/`. Confirm the `DB` binding has `bridge_mailbox`, `bridge_poll_guard`, `bridge_watches`, `reply_subscriptions`, `conversation_streams`, `reply_batches`, `sms_receipts`, `message_drafts` and `observed_replies`. Sites supplies the authentication layer and creates the private plugin from the MCP capability.
+4. Publish the Worker from `dist/server/index.js` with the hosting manifest and all D1 migrations in `dist/drizzle/`. Confirm the `DB` binding has `bridge_mailbox`, `bridge_poll_guard`, `bridge_watches`, `reply_subscriptions`, `conversation_streams`, `reply_batches`, `sms_receipts`, `message_drafts`, `observed_replies`, `receipt_listeners` and `receipt_notifications`. Sites supplies the authentication layer and creates the private plugin from the MCP capability.
 5. Leave the relay secrets unset for this first publication. Sign in as the owner and visit `/setup` on the published origin. Save the returned `owner` value privately. It is scoped to this Site. The unconfigured relay advertises no tools. If the route is unavailable, check the audience and login before proceeding.
 
 ## 3. Pair the relay and Mac
@@ -90,12 +90,12 @@ In ChatGPT, connect the private iMessage plugin created for the Site. Check **Pl
 
 Run `./scripts/test.sh` from this checkout. Finish any pending send or review before stopping the bridge. Preserve the private project ID, hosting manifest, secrets, D1 database and Keychain enrollment.
 
-1. Update the private Site source from `relay/`. Run `npm test` and `npm run build`. Publish with **all** migrations in `dist/drizzle/` in order, keeping earlier applied migrations intact. After `0003_conversations.sql`, apply `0004_unified.sql`. Check for `message_drafts` and `observed_replies` in `DB` and the new monitoring and timing columns on `conversation_streams` and `reply_batches`. Preserve the original receipt table and queued replies.
+1. Update the private Site source from `relay/`. Run `npm test` and `npm run build`. Publish with **all** migrations in `dist/drizzle/` in order, keeping earlier applied migrations intact. After `0003_conversations.sql`, apply `0004_unified.sql` and then `0005_support.sql`. Check for `message_drafts`, `observed_replies`, `receipt_listeners` and `receipt_notifications` in `DB` and the new monitoring and timing columns on `conversation_streams` and `reply_batches`. Preserve the original receipt table and queued replies.
 
 2. If the Mac already runs the previous release with persistent chat monitoring and SMS verification, keep the signed app and its enrollment. This release changes the relay interface and database. Rebuilding the same Mac app can invalidate privacy grants.
 3. For an older reader, stop the job with `./scripts/bridge stop`. Keep a private backup of the previous app outside `~/Applications/ChatGPT iMessage Bridge.app`. Repeat the [install command](#4-install-the-app) with the same origin and [sending options](#optional-sms). Recheck Full Disk Access, run `./scripts/bridge permissions` and renew any Contacts, Automation and Keychain approvals. Check `./scripts/bridge status` before `./scripts/bridge start`.
 
-4. Open a fresh ChatGPT session. Verify `connection_status`, the [shared tool list](tools.md) and the single `reply.received` event. Expect eight tools in read-only mode and 11 with sending enabled. No send or live subscription is needed for this check.
+4. Open a fresh ChatGPT session. Verify `connection_status`, the [shared tool list](tools.md) and the `reply.received` event. With sending enabled, also check for `send.status_changed`. Expect eight tools in read-only mode and 11 with sending enabled. No send or live subscription is needed for this check.
 
 Update existing notification tasks to use `reply.received`. Register the selected chat and transport directly if the host supports this. Otherwise pass `data.event.arguments` from `subscribe` unchanged. It contains the stable `subscription_id`. Preserve each existing chat position, verify registration and retire duplicate tasks. Replace temporary watches only after checking for unhandled replies. See [monitoring and migration](tools.md#monitoring-an-ongoing-conversation).
 

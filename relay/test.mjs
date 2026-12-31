@@ -17,6 +17,7 @@ sql.exec(readFileSync(new URL('drizzle/0001_watches.sql', import.meta.url), 'utf
 sql.exec(readFileSync(new URL('drizzle/0002_registration.sql', import.meta.url), 'utf8'))
 sql.exec(readFileSync(new URL('drizzle/0003_conversations.sql', import.meta.url), 'utf8'))
 sql.exec(readFileSync(new URL('drizzle/0004_unified.sql', import.meta.url), 'utf8'))
+sql.exec(readFileSync(new URL('drizzle/0005_support.sql', import.meta.url), 'utf8'))
 const mailbox = () => sql.prepare('SELECT * FROM bridge_mailbox').get()
 const owner = 'fixture-owner-091'
 const device = randomUUID()
@@ -500,7 +501,7 @@ for (const t of catalog.tools) {
 }
 assert.deepEqual((await rpc('initialize', {}, '', sending)).serverInfo, {
   name: 'imessage',
-  version: '4.0.3',
+  version: '4.1.0',
 })
 assert.deepEqual((await rpc('server/discover', {}, '', sending)).capabilities, { tools: {}, events: {} })
 assert.deepEqual(await rpc('ping', {}, '', sending), {})
